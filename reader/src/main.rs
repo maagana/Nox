@@ -46,6 +46,8 @@ const PAGE_RATIO: f64 = 0.66;
 const TURN: Duration = Duration::from_millis(340);
 /// How long a page stays open before its place is written into the book.
 const PAUSE: Duration = Duration::from_secs(3);
+/// How long the mouse lies still before the pointer leaves the page.
+const STILL: Duration = Duration::from_secs(3);
 /// The pace of a held arrow key, one page each.
 const HOLD: Duration = Duration::from_millis(200);
 /// How gently a held key comes up to that pace.
@@ -322,6 +324,9 @@ struct App {
     clipboard: Option<Clipboard>,
     /// The pointer is an I-beam. Remembered so a move does not reset it every time.
     beam: bool,
+    /// When the hand last left the mouse, and whether the pointer is gone since.
+    stirred: Option<Instant>,
+    hidden: bool,
 }
 
 struct Raster {
@@ -369,7 +374,12 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor = (position.x, position.y);
+                let to = (position.x, position.y);
+                // The desktop can report the same spot again. That is not a hand.
+                if to != self.cursor {
+                    self.stir(Instant::now());
+                }
+                self.cursor = to;
                 self.aim();
                 self.drag_selection();
             }
@@ -377,10 +387,13 @@ impl ApplicationHandler for App {
                 state,
                 button: MouseButton::Left,
                 ..
-            } => match state {
-                ElementState::Pressed => self.press_left(),
-                ElementState::Released => self.release_left(),
-            },
+            } => {
+                self.stir(Instant::now());
+                match state {
+                    ElementState::Pressed => self.press_left(),
+                    ElementState::Released => self.release_left(),
+                }
+            }
             // The release goes to another window, so stop here.
             WindowEvent::Focused(false) => {
                 self.let_go();
@@ -437,6 +450,8 @@ impl App {
             mods: ModifiersState::empty(),
             clipboard: None,
             beam: false,
+            stirred: None,
+            hidden: false,
         }
     }
 
@@ -488,6 +503,7 @@ impl App {
         self.last_click = None;
         self.reading = false;
         self.save_place();
+        self.stir(Instant::now());
         self.aim();
         self.ask_frame();
     }
@@ -740,10 +756,43 @@ impl App {
         if self.glide.is_some() || self.flow.is_some() {
             window.request_redraw();
         }
-        event_loop.set_control_flow(match self.save_after_pause(Instant::now()) {
+        let now = Instant::now();
+        let waits = [self.save_after_pause(now), self.rest_pointer(now)];
+        event_loop.set_control_flow(match waits.into_iter().flatten().min() {
             Some(later) => ControlFlow::WaitUntil(later),
             None => ControlFlow::Wait,
         });
+    }
+
+    /// The mouse was touched, so the pointer is wanted.
+    fn stir(&mut self, now: Instant) {
+        self.stirred = Some(now);
+        self.show_pointer(true);
+    }
+
+    /// Takes the pointer off the page once the mouse has been still. The desktop
+    /// draws the pointer, so it keeps the reader's own style and is only hidden.
+    /// Until then, answers when to look again.
+    fn rest_pointer(&mut self, now: Instant) -> Option<Instant> {
+        if !self.reading || self.hidden || self.selecting {
+            return None;
+        }
+        let due = self.stirred? + STILL;
+        if now < due {
+            return Some(due);
+        }
+        self.show_pointer(false);
+        None
+    }
+
+    fn show_pointer(&mut self, show: bool) {
+        if self.hidden != show {
+            return;
+        }
+        self.hidden = !show;
+        if let Some(window) = &self.window {
+            window.set_cursor_visible(show);
+        }
     }
 
     /// Saves once the reader has stayed on a page. Until then, answers when to look again.
@@ -3611,5 +3660,37 @@ Into the woods young Actaeon unleashed\n\n";
         app.last_click = None;
         app.press_left();
         assert_eq!(app.selection(), None);
+    }
+
+    #[test]
+    fn a_still_pointer_leaves_the_page_and_comes_back() {
+        let mut app = app_with(small_book());
+        let now = Instant::now();
+        app.stir(now);
+        assert_eq!(app.rest_pointer(now + STILL), None);
+        assert!(!app.hidden, "the shelf keeps its pointer");
+
+        app.open_book();
+        app.ensure_spread(500, 420, 1.0);
+        assert_eq!(app.rest_pointer(now), Some(now + STILL));
+        app.rest_pointer(now + STILL);
+        assert!(app.hidden);
+
+        // Turning pages by key leaves it hidden. Touching the mouse does not.
+        app.arrow(1, ElementState::Pressed, false, now);
+        assert!(app.hidden);
+        app.stir(now + STILL * 2);
+        assert!(!app.hidden);
+
+        // A drag held still is still a drag.
+        app.press_left();
+        app.rest_pointer(now + STILL * 9);
+        assert!(!app.hidden);
+        app.release_left();
+        app.rest_pointer(now + STILL * 9);
+        assert!(app.hidden);
+
+        app.go_home();
+        assert!(!app.hidden, "escape gives the pointer back");
     }
 }
