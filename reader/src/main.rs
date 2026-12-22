@@ -40,6 +40,10 @@ const PAGE_FRAME: f64 = 48.0;
 const PAGE_RATIO: f64 = 0.66;
 /// One sheet hands off to the next. Long enough for the settle to be visible.
 const TURN: Duration = Duration::from_millis(340);
+/// The pace of a held arrow key, one page each.
+const HOLD: Duration = Duration::from_millis(200);
+/// How gently a held key comes up to that pace.
+const HOLD_RAMP: f64 = 0.12;
 
 /// The window and the page both take `paper`, so no edge shows between them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +229,15 @@ struct Glide {
     duration: Duration,
 }
 
+/// Pages moving under a held arrow key. Nothing is queued: it runs while the key is
+/// down, and letting go settles the page already in motion.
+struct Flow {
+    dir: i32,
+    /// Pixels a second, always positive.
+    speed: f64,
+    last: Instant,
+}
+
 /// How far a click grows. A drag keeps the unit of the click that started it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SelectBy {
@@ -263,6 +276,7 @@ struct App {
     shift: f64,
     spread: Option<Spread>,
     glide: Option<Glide>,
+    flow: Option<Flow>,
     /// Pages owed past the committed sheet. A press adds one. The glide eases
     /// toward as many of those as already have pictures.
     goal: i32,
@@ -335,6 +349,8 @@ impl ApplicationHandler for App {
                 ElementState::Pressed => self.press_left(),
                 ElementState::Released => self.release_left(),
             },
+            // The release goes to another window, so stop here.
+            WindowEvent::Focused(false) => self.let_go(),
             WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
             WindowEvent::MouseWheel { delta, phase, .. } => self.turn_page(delta, phase),
             WindowEvent::KeyboardInput { event, .. } => self.on_key(event),
@@ -369,6 +385,7 @@ impl App {
             shift: 0.0,
             spread: None,
             glide: None,
+            flow: None,
             goal: 0,
             dragging: false,
             quiet: None,
@@ -404,12 +421,13 @@ impl App {
         self.shift = 0.0;
         self.goal = 0;
         self.glide = None;
+        self.flow = None;
         self.spread = None;
         window.request_redraw();
     }
 
     fn arrow_page(&mut self, event: KeyEvent) {
-        if !self.reading || event.state != ElementState::Pressed {
+        if !self.reading {
             return;
         }
         let dir = match event.logical_key {
@@ -417,14 +435,120 @@ impl App {
             Key::Named(NamedKey::ArrowLeft) => -1,
             _ => return,
         };
-        let Some(window) = self.window.clone() else {
-            return;
-        };
-        let width = window.inner_size().width as f64;
-        if width <= 0.0 {
+        self.arrow(dir, event.state, event.repeat, Instant::now());
+    }
+
+    /// Each tap owes one page. The repeats the keyboard sends for a held key owe
+    /// nothing. They only say that the key is still down.
+    fn arrow(&mut self, dir: i32, state: ElementState, repeat: bool, now: Instant) {
+        match state {
+            ElementState::Pressed if repeat => self.hold(dir, now),
+            ElementState::Pressed => {
+                self.let_go();
+                self.nudge(dir);
+            }
+            ElementState::Released => {
+                if self.flow.as_ref().is_some_and(|flow| flow.dir == dir) {
+                    self.let_go();
+                }
+            }
+        }
+    }
+
+    fn hold(&mut self, dir: i32, now: Instant) {
+        if self.flow.is_some() || self.dragging {
             return;
         }
-        self.nudge(dir);
+        self.fit();
+        self.goal = 2 * dir;
+        self.clamp_goal_to_book();
+        if self.goal.abs() < 2 {
+            // The book ends within a page. That is an ordinary turn.
+            self.retarget();
+            return;
+        }
+        let speed = (self.glide_speed() * dir as f64).max(0.0);
+        self.glide = None;
+        self.flow = Some(Flow {
+            dir,
+            speed,
+            last: now,
+        });
+        self.ask_frame();
+    }
+
+    fn step_flow(&mut self, now: Instant) {
+        let pace = self.sheet_step() / HOLD.as_secs_f64();
+        let Some(flow) = &mut self.flow else {
+            return;
+        };
+        let dir = flow.dir;
+        // A late frame moves at most a little, so the pages never leap.
+        let dt = now.duration_since(flow.last).as_secs_f64().min(0.05);
+        flow.last = now;
+        flow.speed += (pace - flow.speed) * (1.0 - (-dt / HOLD_RAMP).exp());
+        self.goal = 2 * dir;
+        let ahead = dir as f64 * flow.speed * dt;
+        self.clamp_goal_to_book();
+        if self.goal.abs() < 2 {
+            self.settle(self.goal);
+            return;
+        }
+        self.shift += ahead;
+    }
+
+    /// The key came up. Finish the page in motion and owe nothing more.
+    fn let_go(&mut self) {
+        let Some(flow) = &self.flow else {
+            return;
+        };
+        let moving = self.shift * flow.dir as f64 >= 1.0;
+        self.settle(if moving { flow.dir } else { 0 });
+    }
+
+    /// Slow down from the pace of the flow. `ease_out` leaves at three times its
+    /// average speed, so this length starts at the speed the page already has.
+    fn settle(&mut self, goal: i32) {
+        let Some(flow) = self.flow.take() else {
+            return;
+        };
+        self.goal = goal;
+        let to = goal as f64 * self.sheet_step();
+        let secs = 3.0 * (to - self.shift).abs() / flow.speed.max(1.0);
+        self.glide = Some(Glide {
+            from: self.shift,
+            to,
+            started: flow.last,
+            duration: Duration::from_secs_f64(secs.clamp(0.05, 0.6)),
+        });
+        self.ask_frame();
+    }
+
+    fn glide_speed(&self) -> f64 {
+        let Some(glide) = &self.glide else {
+            return 0.0;
+        };
+        let dur = glide.duration.as_secs_f64();
+        let t = if dur <= 1e-6 {
+            1.0
+        } else {
+            glide.started.elapsed().as_secs_f64() / dur
+        };
+        glide_velocity(glide.from, glide.to, t, glide.duration)
+    }
+
+    /// Match the pages to the window. A test has no window and sizes them itself.
+    fn fit(&mut self) {
+        if let Some(window) = self.window.clone() {
+            let size = window.inner_size();
+            self.ensure_spread(size.width, size.height, window.scale_factor());
+        }
+    }
+
+    fn ask_frame(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
     }
 
     fn turn_page(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
@@ -438,6 +562,7 @@ impl App {
         if width <= 0.0 {
             return;
         }
+        self.let_go();
         match delta {
             MouseScrollDelta::LineDelta(x, y) => {
                 let toward_next = if x.abs() >= y.abs() { -x } else { -y };
@@ -466,11 +591,7 @@ impl App {
         if dir == 0 {
             return;
         }
-        let Some(window) = self.window.clone() else {
-            return;
-        };
-        let size = window.inner_size();
-        self.ensure_spread(size.width, size.height, window.scale_factor());
+        self.fit();
         if dir < 0 {
             self.ensure_prev();
         }
@@ -489,14 +610,10 @@ impl App {
     /// Point the glide at the pages owed. A press that arrives mid-slide moves
     /// the destination. It does not wait for this slide to rest and start another.
     fn retarget(&mut self) {
-        if self.dragging {
+        if self.dragging || self.flow.is_some() {
             return;
         }
-        let Some(window) = self.window.clone() else {
-            return;
-        };
-        let size = window.inner_size();
-        self.ensure_spread(size.width, size.height, window.scale_factor());
+        self.fit();
         if self.goal < 0 {
             self.ensure_prev();
         }
@@ -512,19 +629,7 @@ impl App {
         if self.glide.is_none() && (self.shift - target).abs() < 0.5 {
             return;
         }
-        let velocity = self
-            .glide
-            .as_ref()
-            .map(|glide| {
-                let dur = glide.duration.as_secs_f64();
-                let t = if dur <= 1e-6 {
-                    1.0
-                } else {
-                    glide.started.elapsed().as_secs_f64() / dur
-                };
-                glide_velocity(glide.from, glide.to, t, glide.duration)
-            })
-            .unwrap_or(0.0);
+        let velocity = self.glide_speed();
         let step = self.sheet_step().max(1.0);
         self.glide = Some(Glide {
             from: self.shift,
@@ -532,7 +637,7 @@ impl App {
             started: Instant::now(),
             duration: glide_duration(target - self.shift, velocity, step),
         });
-        window.request_redraw();
+        self.ask_frame();
     }
 
     /// The display asks for the next frame. A timer at 16ms drifts off the refresh.
@@ -566,7 +671,7 @@ impl App {
                 return;
             }
         }
-        if self.glide.is_some() {
+        if self.glide.is_some() || self.flow.is_some() {
             window.request_redraw();
         }
         event_loop.set_control_flow(ControlFlow::Wait);
@@ -689,12 +794,12 @@ impl App {
     }
 
     /// Runs after the frame is on screen. A press that outruns the pictures
-    /// waits here, one new sheet a frame, then the same glide continues.
-    fn after_frame(&mut self, window: &Window) {
+    /// waits here, one new sheet a frame, then the same glide continues. The answer
+    /// is whether another frame is needed.
+    fn after_frame(&mut self) -> bool {
         self.clamp_goal_to_book();
         if self.recolor_one_hidden() {
-            window.request_redraw();
-            return;
+            return true;
         }
         if self.runway_short() {
             self.prepare_far_page();
@@ -702,9 +807,7 @@ impl App {
         } else if self.glide.is_none() && !self.dragging {
             self.prepare_far_page();
         }
-        if self.glide.is_some() {
-            window.request_redraw();
-        }
+        self.glide.is_some() || self.flow.is_some()
     }
 
     fn commit_forward(&mut self) -> bool {
@@ -794,6 +897,7 @@ impl App {
         };
         if self.reading {
             self.ensure_spread(width.get(), height.get(), scale);
+            self.step_flow(Instant::now());
             self.step_glide();
             if !self.dragging {
                 self.cross_pages();
@@ -866,7 +970,9 @@ impl App {
         }
         buffer.present().expect("the window refused the frame");
         if self.reading {
-            self.after_frame(&window);
+            if self.after_frame() {
+                window.request_redraw();
+            }
         }
     }
 
@@ -970,12 +1076,12 @@ impl App {
     }
 
     fn sheet_step(&self) -> f64 {
-        let Some(window) = &self.window else {
+        let Some(spread) = &self.spread else {
             return 1.0;
         };
-        let size = window.inner_size();
-        let (page_x, _, _, _) = sheet_box(size.width, size.height, window.scale_factor());
-        turn_step(size.width, page_x)
+        let scale = f64::from_bits(spread.scale_bits);
+        let (page_x, _, _, _) = sheet_box(spread.width, spread.height, scale);
+        turn_step(spread.width, page_x)
     }
 
     fn pixel_goal(&self) -> f64 {
@@ -1230,6 +1336,7 @@ impl App {
 
     fn on_key(&mut self, event: KeyEvent) {
         if event.state != ElementState::Pressed {
+            self.arrow_page(event);
             return;
         }
         let ctrl = self.mods.control_key() && !self.mods.alt_key();
@@ -3149,5 +3256,103 @@ Into the woods young Actaeon unleashed\n\n";
             .filter(|ch| !ch.is_whitespace() && *ch != '\u{2039}' && *ch != '\u{203a}')
             .count();
         assert_eq!(seen, whole);
+    }
+
+    /// The turning half of a redraw, sixty times a second, without a window.
+    fn frames(app: &mut App, now: &mut Instant, count: usize) {
+        for _ in 0..count {
+            *now += Duration::from_micros(16_667);
+            app.step_flow(*now);
+            app.cross_pages();
+            app.clamp_shift();
+            app.after_frame();
+        }
+    }
+
+    /// Jump to the end of the glide and count the pages it lands on.
+    fn finish(app: &mut App) {
+        for _ in 0..20 {
+            if let Some(glide) = &mut app.glide {
+                glide.duration = Duration::ZERO;
+            }
+            app.step_glide();
+            app.cross_pages();
+            app.clamp_shift();
+            app.after_frame();
+        }
+        assert!(app.glide.is_none() && app.flow.is_none());
+        assert_eq!((app.goal, app.shift), (0, 0.0));
+    }
+
+    fn page_number(app: &App) -> usize {
+        let spread = app.spread.as_ref().unwrap();
+        spread.starts.binary_search(&app.place).unwrap()
+    }
+
+    #[test]
+    fn a_held_key_stops_when_it_comes_up() {
+        let mut app = app_with(small_book());
+        app.ensure_spread(500, 420, 1.0);
+        let mut now = Instant::now();
+        app.arrow(1, ElementState::Pressed, false, now);
+        finish(&mut app);
+        assert_eq!(page_number(&app), 1);
+
+        // One second held, with the keyboard repeating 25 times.
+        for _ in 0..25 {
+            app.arrow(1, ElementState::Pressed, true, now);
+            frames(&mut app, &mut now, 2);
+            assert!(app.goal <= 2, "{} pages were queued", app.goal);
+        }
+        frames(&mut app, &mut now, 10);
+        let held = page_number(&app);
+        assert!((4..=6).contains(&held), "a second reached page {held}");
+
+        app.arrow(1, ElementState::Released, false, now);
+        assert!(app.flow.is_none());
+        assert!(app.glide.as_ref().unwrap().duration <= Duration::from_millis(600));
+        finish(&mut app);
+        assert!(page_number(&app) <= held + 1, "it kept turning after release");
+
+        // The same the other way, down to the first page and no further.
+        app.arrow(-1, ElementState::Pressed, false, now);
+        for _ in 0..80 {
+            app.arrow(-1, ElementState::Pressed, true, now);
+            frames(&mut app, &mut now, 2);
+        }
+        app.arrow(-1, ElementState::Released, false, now);
+        finish(&mut app);
+        assert_eq!(app.place, 0);
+    }
+
+    #[test]
+    fn every_tap_still_counts() {
+        let mut app = app_with(small_book());
+        app.ensure_spread(500, 420, 1.0);
+        let now = Instant::now();
+        for _ in 0..4 {
+            app.arrow(1, ElementState::Pressed, false, now);
+            app.arrow(1, ElementState::Released, false, now);
+        }
+        assert_eq!(app.goal, 4);
+        finish(&mut app);
+        assert_eq!(page_number(&app), 4);
+    }
+
+    #[test]
+    fn letting_go_does_not_jolt_the_page() {
+        let mut app = app_with(small_book());
+        app.ensure_spread(500, 420, 1.0);
+        let mut now = Instant::now();
+        app.arrow(1, ElementState::Pressed, true, now);
+        frames(&mut app, &mut now, 45);
+        while app.shift < app.sheet_step() * 0.4 || app.shift > app.sheet_step() * 0.8 {
+            frames(&mut app, &mut now, 1);
+        }
+        let before = app.flow.as_ref().unwrap().speed;
+        app.arrow(1, ElementState::Released, false, now);
+        let glide = app.glide.as_ref().unwrap();
+        let after = glide_velocity(glide.from, glide.to, 0.0, glide.duration);
+        assert!((after - before).abs() < before * 0.02, "{before} became {after}");
     }
 }
