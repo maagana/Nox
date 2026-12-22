@@ -1,6 +1,7 @@
 // One window, dark or light. Ctrl+/ switches. The Bruno cover stands in the first place of the shelf.
 // A click on that cover opens a page the same color as the window around it.
 // The wheel and the arrow keys turn that page sideways.
+// Escape goes back to the shelf, and the book keeps its place.
 // A drag across the words selects them. Ctrl+C copies that selection.
 // The path is fixed on purpose: this step shows one book, not a shelf of choices.
 
@@ -417,15 +418,41 @@ impl App {
         if !on_cover {
             return;
         }
+        self.open_book();
+    }
+
+    /// Opens where the reader left off. The pages stay in memory on the shelf, so
+    /// this only shows them again.
+    fn open_book(&mut self) {
         self.reading = true;
-        self.place = 0;
-        self.kept = 0;
-        self.shift = 0.0;
+        self.ask_frame();
+    }
+
+    /// Escape. There is nothing to confirm, because nothing waits to be saved.
+    fn go_home(&mut self) {
+        if !self.reading {
+            return;
+        }
+        // Pages already asked for count, so the book opens where it was headed.
+        self.let_go();
+        while self.goal > 0 && self.commit_forward() {
+            self.goal -= 1;
+        }
+        while self.goal < 0 && self.commit_back() {
+            self.goal += 1;
+        }
         self.goal = 0;
+        self.shift = 0.0;
         self.glide = None;
-        self.flow = None;
-        self.spread = None;
-        window.request_redraw();
+        self.dragging = false;
+        self.quiet = None;
+        self.anchor = None;
+        self.focus = None;
+        self.selecting = false;
+        self.last_click = None;
+        self.reading = false;
+        self.aim();
+        self.ask_frame();
     }
 
     fn arrow_page(&mut self, event: KeyEvent) {
@@ -1347,6 +1374,10 @@ impl App {
             if !event.repeat {
                 self.switch_theme();
             }
+            return;
+        }
+        if event.logical_key == Key::Named(NamedKey::Escape) {
+            self.go_home();
             return;
         }
         let copy = ctrl
@@ -3373,5 +3404,41 @@ Into the woods young Actaeon unleashed\n\n";
             let [_, r, _, b] = over.to_be_bytes();
             assert!(r > b + 60, "{over:06x} in {theme:?} lost its color");
         }
+    }
+
+    #[test]
+    fn escape_goes_home_and_the_book_keeps_its_place() {
+        let mut app = app_with(small_book());
+        app.go_home();
+        assert!(!app.reading, "escape on the shelf does nothing");
+
+        app.open_book();
+        app.ensure_spread(500, 420, 1.0);
+        let now = Instant::now();
+        // Escape comes before three quick taps have finished turning.
+        for _ in 0..3 {
+            app.arrow(1, ElementState::Pressed, false, now);
+        }
+        app.anchor = Some(app.place);
+        app.focus = Some(app.place + 5);
+        app.go_home();
+        assert!(!app.reading);
+        assert!(app.selection().is_none());
+        assert!(app.glide.is_none() && app.flow.is_none());
+        assert_eq!((app.goal, app.shift), (0, 0.0));
+        assert_eq!(page_number(&app), 3);
+
+        // A new theme and size on the shelf do not lose the page either.
+        let reading = app.place;
+        app.switch_theme();
+        app.open_book();
+        app.ensure_spread(640, 700, 1.0);
+        let current = &app.spread.as_ref().unwrap().current;
+        assert!(app.reading && current.start <= reading && reading < current.end);
+
+        // Escape while an arrow is held stops there too.
+        app.arrow(-1, ElementState::Pressed, true, now);
+        app.go_home();
+        assert!(app.flow.is_none() && app.glide.is_none() && !app.reading);
     }
 }
