@@ -46,6 +46,7 @@ const HOLD: Duration = Duration::from_millis(200);
 const HOLD_RAMP: f64 = 0.12;
 
 /// The window and the page both take `paper`, so no edge shows between them.
+/// Every color here is a gray. Color belongs to the works, not to the app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Theme {
     Dark,
@@ -67,11 +68,12 @@ impl Theme {
         }
     }
 
-    /// The paper behind selected words.
-    fn selected(self) -> u32 {
+    /// How much ink the selection lays over the page, out of 255. A faint gray is
+    /// easier to see on white than on black, so dark needs a little more.
+    fn selection(self) -> u32 {
         match self {
-            Theme::Dark => 0x0026_4A78,
-            Theme::Light => 0x00B9_D2F5,
+            Theme::Dark => 46,
+            Theme::Light => 33,
         }
     }
 
@@ -2571,14 +2573,10 @@ fn tint_rect(
     }
 }
 
-/// Paper takes the selection color. Ink stays ink. The gray edge of a letter mixes.
+/// A thin layer of the ink color over whatever is there. Letters are already that
+/// color, so they stay sharp. Anything colored underneath still shows through.
 fn under_selection(pixel: u32, theme: Theme) -> u32 {
-    let light = (((pixel >> 16) & 255) + ((pixel >> 8) & 255) + (pixel & 255)) / 3;
-    let paper = match theme {
-        Theme::Dark => 255 - light,
-        Theme::Light => light,
-    };
-    mix(pixel, theme.selected(), paper)
+    mix(pixel, theme.ink(), theme.selection())
 }
 
 /// `amount` runs from 0, all `under`, to 255, all `over`.
@@ -3023,7 +3021,7 @@ Into the woods young Actaeon unleashed\n\n";
     #[test]
     fn selection_color_replaces_paper_and_leaves_ink() {
         for theme in [Theme::Dark, Theme::Light] {
-            assert_eq!(under_selection(theme.paper(), theme), theme.selected());
+            assert_ne!(under_selection(theme.paper(), theme), theme.paper());
             assert_eq!(under_selection(theme.ink(), theme), theme.ink());
         }
     }
@@ -3071,7 +3069,7 @@ Into the woods young Actaeon unleashed\n\n";
         for y in top..bottom {
             for x in left..right {
                 let pixel = buffer[(y * 400 + x) as usize];
-                paper |= pixel == 0x00B9_D2_F5;
+                paper |= pixel == under_selection(Theme::Light.paper(), Theme::Light);
                 ink |= pixel == 0;
             }
         }
@@ -3354,5 +3352,26 @@ Into the woods young Actaeon unleashed\n\n";
         let glide = app.glide.as_ref().unwrap();
         let after = glide_velocity(glide.from, glide.to, 0.0, glide.duration);
         assert!((after - before).abs() < before * 0.02, "{before} became {after}");
+    }
+
+    #[test]
+    fn the_app_itself_has_no_color() {
+        for theme in [Theme::Dark, Theme::Light] {
+            for color in [theme.paper(), theme.ink(), under_selection(theme.paper(), theme)] {
+                let [_, r, g, b] = color.to_be_bytes();
+                assert!(r == g && g == b, "{color:06x} in {theme:?} is not a gray");
+            }
+        }
+    }
+
+    #[test]
+    fn a_color_shows_through_the_selection() {
+        let yellow = 0x00FF_E066;
+        for theme in [Theme::Dark, Theme::Light] {
+            let over = under_selection(yellow, theme);
+            assert_ne!(over, yellow, "the selection does not show over a color");
+            let [_, r, _, b] = over.to_be_bytes();
+            assert!(r > b + 60, "{over:06x} in {theme:?} lost its color");
+        }
     }
 }
