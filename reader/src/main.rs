@@ -1,13 +1,16 @@
 // One window, dark or light. Ctrl+/ switches. The Bruno cover stands in the first place of the shelf.
 // A click on that cover opens a page the same color as the window around it.
 // The wheel and the arrow keys turn that page sideways.
-// Escape goes back to the shelf, and the book keeps its place.
+// Escape goes back to the shelf. The book keeps its place, even after Nox closes.
 // A drag across the words selects them. Ctrl+C copies that selection.
 // The path is fixed on purpose: this step shows one book, not a shelf of choices.
+
+mod keep;
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -41,6 +44,8 @@ const PAGE_FRAME: f64 = 48.0;
 const PAGE_RATIO: f64 = 0.66;
 /// One sheet hands off to the next. Long enough for the settle to be visible.
 const TURN: Duration = Duration::from_millis(340);
+/// How long a page stays open before its place is written into the book.
+const PAUSE: Duration = Duration::from_secs(3);
 /// The pace of a held arrow key, one page each.
 const HOLD: Duration = Duration::from_millis(200);
 /// How gently a held key comes up to that pace.
@@ -75,6 +80,21 @@ impl Theme {
         match self {
             Theme::Dark => 46,
             Theme::Light => 33,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Theme::Dark => "dark",
+            Theme::Light => "light",
+        }
+    }
+
+    /// Anything unreadable is dark, the way Nox first opens.
+    fn read(file: &Path) -> Self {
+        match std::fs::read_to_string(file) {
+            Ok(text) if text.trim() == Theme::Light.name() => Theme::Light,
+            _ => Theme::Dark,
         }
     }
 
@@ -275,6 +295,12 @@ struct App {
     /// Byte where the reader last turned to. A resize shows the page that holds it,
     /// and does not move it, so returning to a size returns to the same page.
     kept: usize,
+    /// The place already in the file, and when the reader last moved from it.
+    saved: usize,
+    moved: Option<Instant>,
+    /// Both are None in a test, so a test never writes to the real ones.
+    keeper: Option<keep::Keeper>,
+    theme_file: Option<PathBuf>,
     /// Pixels toward the next page. Positive slides the current page left.
     shift: f64,
     spread: Option<Spread>,
@@ -333,7 +359,10 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.go_home();
+                event_loop.exit();
+            }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -353,7 +382,10 @@ impl ApplicationHandler for App {
                 ElementState::Released => self.release_left(),
             },
             // The release goes to another window, so stop here.
-            WindowEvent::Focused(false) => self.let_go(),
+            WindowEvent::Focused(false) => {
+                self.let_go();
+                self.save_place();
+            }
             WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
             WindowEvent::MouseWheel { delta, phase, .. } => self.turn_page(delta, phase),
             WindowEvent::KeyboardInput { event, .. } => self.on_key(event),
@@ -385,6 +417,10 @@ impl App {
             reading: false,
             place: 0,
             kept: 0,
+            saved: 0,
+            moved: None,
+            keeper: None,
+            theme_file: None,
             shift: 0.0,
             spread: None,
             glide: None,
@@ -451,6 +487,7 @@ impl App {
         self.selecting = false;
         self.last_click = None;
         self.reading = false;
+        self.save_place();
         self.aim();
         self.ask_frame();
     }
@@ -703,7 +740,31 @@ impl App {
         if self.glide.is_some() || self.flow.is_some() {
             window.request_redraw();
         }
-        event_loop.set_control_flow(ControlFlow::Wait);
+        event_loop.set_control_flow(match self.save_after_pause(Instant::now()) {
+            Some(later) => ControlFlow::WaitUntil(later),
+            None => ControlFlow::Wait,
+        });
+    }
+
+    /// Saves once the reader has stayed on a page. Until then, answers when to look again.
+    fn save_after_pause(&mut self, now: Instant) -> Option<Instant> {
+        let due = self.moved? + PAUSE;
+        if now < due {
+            return Some(due);
+        }
+        self.save_place();
+        None
+    }
+
+    fn save_place(&mut self) {
+        self.moved = None;
+        if self.kept == self.saved {
+            return;
+        }
+        self.saved = self.kept;
+        if let Some(keeper) = &self.keeper {
+            keeper.bookmark(self.kept);
+        }
     }
 
     fn step_glide(&mut self) {
@@ -853,6 +914,7 @@ impl App {
             let staged = spread.staged_next.take();
             self.place = spread.current.start;
             self.kept = self.place;
+            self.moved = Some(Instant::now());
             if spread.starts.last().is_some_and(|last| *last < self.place) {
                 spread.starts.push(self.place);
             }
@@ -908,6 +970,7 @@ impl App {
         spread.prev = spread.staged_prev.take();
         self.place = spread.current.start;
         self.kept = self.place;
+        self.moved = Some(Instant::now());
         self.ensure_prev();
         true
     }
@@ -1393,6 +1456,9 @@ impl App {
     /// the next frame redraws what shows and later frames catch up on the rest.
     fn switch_theme(&mut self) {
         self.theme = self.theme.other();
+        if let Some(file) = &self.theme_file {
+            keep::write_theme(file, self.theme.name());
+        }
         if let Some(window) = &self.window {
             window.request_redraw();
         }
@@ -2673,6 +2739,14 @@ fn main() {
     let (cover, words) = load_book();
     let event_loop = EventLoop::new().expect("the desktop has no event loop");
     let mut app = App::new(cover, words);
+    let book = PathBuf::from(BOOK);
+    app.kept = keep::read_bookmark(&book, &app.words);
+    app.saved = app.kept;
+    app.keeper = Some(keep::Keeper::new(book, &app.words));
+    app.theme_file = keep::theme_file();
+    if let Some(file) = &app.theme_file {
+        app.theme = Theme::read(file);
+    }
     event_loop.run_app(&mut app).expect("the window stopped");
 }
 
@@ -3440,5 +3514,56 @@ Into the woods young Actaeon unleashed\n\n";
         app.arrow(-1, ElementState::Pressed, true, now);
         app.go_home();
         assert!(app.flow.is_none() && app.glide.is_none() && !app.reading);
+    }
+
+    #[test]
+    fn a_place_is_saved_after_a_pause_and_on_the_way_out() {
+        let mut app = app_with(small_book());
+        app.open_book();
+        app.ensure_spread(500, 420, 1.0);
+        assert_eq!(app.save_after_pause(Instant::now()), None, "nothing moved yet");
+
+        app.commit_forward();
+        let turned = app.moved.unwrap();
+        assert_eq!(app.save_after_pause(turned), Some(turned + PAUSE));
+        assert_eq!(app.saved, 0, "it saved while the page had just turned");
+        assert_eq!(app.save_after_pause(turned + PAUSE), None);
+        assert_eq!(app.saved, app.place);
+
+        app.commit_forward();
+        app.go_home();
+        assert_eq!(app.saved, app.place);
+        assert_eq!(app.save_after_pause(Instant::now()), None, "nothing left to save");
+    }
+
+    #[test]
+    fn a_bookmark_opens_the_page_that_holds_it() {
+        let words = small_book();
+        let mut app = app_with(words.clone());
+        app.ensure_spread(500, 420, 1.0);
+        for _ in 0..9 {
+            app.commit_forward();
+        }
+        let left = app.kept;
+        let mut again = app_with(words);
+        again.kept = left;
+        again.open_book();
+        again.ensure_spread(500, 420, 1.0);
+        assert_eq!(again.place, left);
+        assert_eq!(page_number(&again), 9);
+    }
+
+    #[test]
+    fn the_theme_comes_back() {
+        let folder = std::env::temp_dir().join(format!("nox-test-{}-theme", std::process::id()));
+        let file = folder.join("nox").join("theme");
+        assert_eq!(Theme::read(&file), Theme::Dark);
+        let mut app = app_with(small_book());
+        app.theme_file = Some(file.clone());
+        for _ in 0..3 {
+            app.switch_theme();
+            assert_eq!(Theme::read(&file), app.theme);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }
