@@ -1,5 +1,5 @@
-// One black window. The Bruno cover stands in the first place of the shelf.
-// A click on that cover opens a white page, centered in the black window.
+// One window, dark or light. Ctrl+/ switches. The Bruno cover stands in the first place of the shelf.
+// A click on that cover opens a page the same color as the window around it.
 // The wheel and the arrow keys turn that page sideways.
 // A drag across the words selects them. Ctrl+C copies that selection.
 // The path is fixed on purpose: this step shows one book, not a shelf of choices.
@@ -38,12 +38,46 @@ const PAGE_MARGIN: f64 = 36.0;
 const MEASURE: f64 = 640.0;
 const PAGE_FRAME: f64 = 48.0;
 const PAGE_RATIO: f64 = 0.66;
-const PAPER: u32 = 0x00FF_FFFF;
-const INK_R: u32 = 0;
-const INK_G: u32 = 0;
-const INK_B: u32 = 0;
 /// One sheet hands off to the next. Long enough for the settle to be visible.
 const TURN: Duration = Duration::from_millis(340);
+
+/// The window and the page both take `paper`, so no edge shows between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Theme {
+    Dark,
+    Light,
+}
+
+impl Theme {
+    fn paper(self) -> u32 {
+        match self {
+            Theme::Dark => 0x0000_0000,
+            Theme::Light => 0x00FF_FFFF,
+        }
+    }
+
+    fn ink(self) -> u32 {
+        match self {
+            Theme::Dark => 0x00FF_FFFF,
+            Theme::Light => 0x0000_0000,
+        }
+    }
+
+    /// The paper behind selected words.
+    fn selected(self) -> u32 {
+        match self {
+            Theme::Dark => 0x0026_4A78,
+            Theme::Light => 0x00B9_D2F5,
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Theme::Dark => Theme::Light,
+            Theme::Light => Theme::Dark,
+        }
+    }
+}
 
 struct Cover {
     width: u32,
@@ -121,6 +155,8 @@ struct Page {
     margin_y: f32,
     /// The sheet, drawn once. A turn copies this picture.
     picture: Vec<u32>,
+    /// The colors in that picture. None until it is drawn.
+    drawn_in: Option<Theme>,
 }
 
 #[derive(Clone, Copy)]
@@ -141,6 +177,37 @@ struct Spread {
     /// turn only copies pictures and the landing does no layout.
     staged_next: Option<Page>,
     staged_prev: Option<Page>,
+}
+
+impl Spread {
+    /// A page that shows at this shift but still has the other theme's colors.
+    fn stale_on_screen(&mut self, theme: Theme, shift: f64) -> Option<&mut Page> {
+        let beside = if shift > 0.0 {
+            self.next.as_mut()
+        } else if shift < 0.0 {
+            self.prev.as_mut()
+        } else {
+            None
+        };
+        [Some(&mut self.current), beside]
+            .into_iter()
+            .flatten()
+            .find(|page| page.drawn_in != Some(theme))
+    }
+
+    /// Any page still in the other theme's colors, nearest first.
+    fn stale(&mut self, theme: Theme) -> Option<&mut Page> {
+        [
+            Some(&mut self.current),
+            self.next.as_mut(),
+            self.prev.as_mut(),
+            self.staged_next.as_mut(),
+            self.staged_prev.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|page| page.drawn_in != Some(theme))
+    }
 }
 
 struct Glide {
@@ -167,6 +234,7 @@ struct Click {
 }
 
 struct App {
+    theme: Theme,
     cover: Cover,
     words: String,
     marks: Vec<Mark>,
@@ -577,6 +645,10 @@ impl App {
     /// waits here, one new sheet a frame, then the same glide continues.
     fn after_frame(&mut self, window: &Window) {
         self.clamp_goal_to_book();
+        if self.recolor_one_hidden() {
+            window.request_redraw();
+            return;
+        }
         if self.runway_short() {
             self.prepare_far_page();
             self.retarget();
@@ -632,6 +704,7 @@ impl App {
             &self.bold,
             &self.bold_italic,
             &mut self.rasters,
+            self.theme,
         );
         if let Some(spread) = &mut self.spread {
             spread.next = Some(next);
@@ -686,6 +759,7 @@ impl App {
                 &self.bold,
                 &self.bold_italic,
                 &mut self.rasters,
+                self.theme,
             );
         }
         if let Some(spread) = &mut self.spread {
@@ -713,6 +787,7 @@ impl App {
                 self.cross_pages();
             }
             self.clamp_shift();
+            self.recolor_on_screen();
             self.aim();
         }
         let selected = if self.reading { self.selection() } else { None };
@@ -724,7 +799,7 @@ impl App {
             .expect("the window refused a size");
         let mut buffer = surface.buffer_mut().expect("the window refused a frame");
         if self.reading {
-            buffer.fill(0);
+            buffer.fill(self.theme.paper());
             let shift = self.shift;
             let (page_x, page_y, _, _) = sheet_box(width.get(), height.get(), scale);
             let step = turn_step(width.get(), page_x);
@@ -738,6 +813,7 @@ impl App {
                 here,
                 page_y,
                 selected,
+                self.theme,
             );
             if shift > 0.0 {
                 if let Some(next) = &spread.next {
@@ -749,6 +825,7 @@ impl App {
                         ahead,
                         page_y,
                         selected,
+                        self.theme,
                     );
                 }
             } else if shift < 0.0 {
@@ -761,11 +838,19 @@ impl App {
                         behind,
                         page_y,
                         selected,
+                        self.theme,
                     );
                 }
             }
         } else {
-            paint_shelf(&mut buffer, width.get(), height.get(), scale, &self.cover);
+            paint_shelf(
+                &mut buffer,
+                width.get(),
+                height.get(),
+                scale,
+                &self.cover,
+                self.theme,
+            );
         }
         buffer.present().expect("the window refused the frame");
         if self.reading {
@@ -845,6 +930,7 @@ impl App {
             &self.bold,
             &self.bold_italic,
             &mut self.rasters,
+            self.theme,
         );
         if let Some(page) = &mut next {
             stamp_page(
@@ -854,6 +940,7 @@ impl App {
                 &self.bold,
                 &self.bold_italic,
                 &mut self.rasters,
+                self.theme,
             );
         }
         if let Some(page) = &mut prev {
@@ -864,6 +951,7 @@ impl App {
                 &self.bold,
                 &self.bold_italic,
                 &mut self.rasters,
+                self.theme,
             );
         }
         self.place = current.start;
@@ -1043,6 +1131,7 @@ impl App {
             &self.bold,
             &self.bold_italic,
             &mut self.rasters,
+            self.theme,
         );
         if let Some(spread) = &mut self.spread {
             spread.staged_prev = Some(prev);
@@ -1073,6 +1162,7 @@ impl App {
             &self.bold,
             &self.bold_italic,
             &mut self.rasters,
+            self.theme,
         );
         Some(page)
     }
@@ -1113,6 +1203,7 @@ impl App {
                 &self.bold,
                 &self.bold_italic,
                 &mut self.rasters,
+                self.theme,
             );
         }
         if let Some(spread) = &mut self.spread {
@@ -1202,14 +1293,68 @@ impl App {
         if event.state != ElementState::Pressed {
             return;
         }
-        let copy = self.mods.control_key()
-            && !self.mods.alt_key()
+        let ctrl = self.mods.control_key() && !self.mods.alt_key();
+        // Holding the keys down would flicker, so only the first press counts.
+        if ctrl && matches!(&event.logical_key, Key::Character(text) if text == "/") {
+            if !event.repeat {
+                self.switch_theme();
+            }
+            return;
+        }
+        let copy = ctrl
             && matches!(&event.logical_key, Key::Character(text) if text.eq_ignore_ascii_case("c"));
         if copy {
             self.publish(LinuxClipboardKind::Clipboard);
             return;
         }
         self.arrow_page(event);
+    }
+
+    /// Only the choice changes here. Each page knows the colors it was drawn in, so
+    /// the next frame redraws what shows and later frames catch up on the rest.
+    fn switch_theme(&mut self) {
+        self.theme = self.theme.other();
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn recolor_on_screen(&mut self) {
+        let Some(spread) = &mut self.spread else {
+            return;
+        };
+        while let Some(page) = spread.stale_on_screen(self.theme, self.shift) {
+            stamp_page(
+                page,
+                &self.roman,
+                &self.italic,
+                &self.bold,
+                &self.bold_italic,
+                &mut self.rasters,
+                self.theme,
+            );
+        }
+    }
+
+    /// One hidden page a frame, so a turn right after a switch stays smooth.
+    fn recolor_one_hidden(&mut self) -> bool {
+        let Some(page) = self
+            .spread
+            .as_mut()
+            .and_then(|spread| spread.stale(self.theme))
+        else {
+            return false;
+        };
+        stamp_page(
+            page,
+            &self.roman,
+            &self.italic,
+            &self.bold,
+            &self.bold_italic,
+            &mut self.rasters,
+            self.theme,
+        );
+        true
     }
 
     /// One, two, three: a letter, the word around it, the paragraph around it.
@@ -1408,8 +1553,15 @@ fn cover_slot(scale: f64, cover: &Cover) -> (u32, u32, u32, u32) {
     (margin, margin, dest_w, dest_h)
 }
 
-fn paint_shelf(buffer: &mut [u32], width: u32, height: u32, scale: f64, cover: &Cover) {
-    buffer.fill(0);
+fn paint_shelf(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    scale: f64,
+    cover: &Cover,
+    theme: Theme,
+) {
+    buffer.fill(theme.paper());
 
     let scale = sane_scale(scale);
     let margin = (MARGIN * scale).round().max(0.0) as u32;
@@ -1523,6 +1675,7 @@ fn layout_page(
         margin_x: frame.margin_x,
         margin_y: frame.margin_y,
         picture: Vec::new(),
+        drawn_in: None,
     }
 }
 
@@ -1949,6 +2102,7 @@ fn stamp_page(
     bold: &Font,
     bold_italic: &Font,
     rasters: &mut HashMap<(bool, bool, u32, char), Raster>,
+    theme: Theme,
 ) {
     let faces = Faces {
         roman,
@@ -1956,13 +2110,15 @@ fn stamp_page(
         bold,
         bold_italic,
     };
-    page.picture = stamp(page, &faces, rasters);
+    page.picture = stamp(page, &faces, rasters, theme);
+    page.drawn_in = Some(theme);
 }
 
 fn stamp(
     page: &Page,
     faces: &Faces,
     rasters: &mut HashMap<(bool, bool, u32, char), Raster>,
+    theme: Theme,
 ) -> Vec<u32> {
     let mut picture = vec![0; (page.width as usize).saturating_mul(page.height as usize)];
     paint_page(
@@ -1974,6 +2130,7 @@ fn stamp(
         0.0,
         faces,
         rasters,
+        theme,
     );
     picture
 }
@@ -1986,6 +2143,7 @@ fn blit_sheet(
     origin_x: f64,
     origin_y: f64,
     selected: Option<(usize, usize)>,
+    theme: Theme,
 ) {
     blit_picture(
         buffer,
@@ -1998,7 +2156,9 @@ fn blit_sheet(
         origin_y,
     );
     if let Some((lo, hi)) = selected {
-        paint_selection(buffer, width, height, page, origin_x, origin_y, lo, hi);
+        paint_selection(
+            buffer, width, height, page, origin_x, origin_y, lo, hi, theme,
+        );
     }
 }
 
@@ -2051,6 +2211,7 @@ fn paint_page(
     origin_y: f64,
     faces: &Faces,
     rasters: &mut HashMap<(bool, bool, u32, char), Raster>,
+    theme: Theme,
 ) {
     fill_rect(
         buffer,
@@ -2060,7 +2221,7 @@ fn paint_page(
         origin_y.round() as i32,
         page.width,
         page.height,
-        PAPER,
+        theme.paper(),
     );
     let mut top = origin_y as f32 + page.margin_y;
     for line in &page.lines {
@@ -2095,6 +2256,7 @@ fn paint_page(
                 raster,
                 (origin_x + page.margin_x as f64 + glyph.x as f64).round() as i32,
                 baseline.round() as i32,
+                theme.ink(),
             );
         }
     }
@@ -2133,6 +2295,7 @@ fn blit_glyph(
     raster: &Raster,
     pen_x: i32,
     baseline: i32,
+    color: u32,
 ) {
     if raster.width == 0 || raster.height == 0 {
         return;
@@ -2155,7 +2318,7 @@ fn blit_glyph(
                 continue;
             }
             let index = (dest_row + dest_x as u32) as usize;
-            buffer[index] = ink(buffer[index], alpha);
+            buffer[index] = mix(buffer[index], color, alpha as u32);
         }
     }
 }
@@ -2363,17 +2526,27 @@ fn paint_selection(
     origin_y: f64,
     lo: usize,
     hi: usize,
+    theme: Theme,
 ) {
     for run in selection_runs(page, lo, hi) {
         let x0 = (origin_x + run.x as f64).round() as i32;
         let y0 = (origin_y + run.y as f64).round() as i32;
         let x1 = (origin_x + (run.x + run.w) as f64).round() as i32;
         let y1 = (origin_y + (run.y + run.h) as f64).round() as i32;
-        tint_rect(buffer, width, height, x0, y0, x1, y1);
+        tint_rect(buffer, width, height, x0, y0, x1, y1, theme);
     }
 }
 
-fn tint_rect(buffer: &mut [u32], width: u32, height: u32, x0: i32, y0: i32, x1: i32, y1: i32) {
+fn tint_rect(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    theme: Theme,
+) {
     let left = x0.max(0) as u32;
     let top = y0.max(0) as u32;
     let right = (x1.max(0) as u32).min(width);
@@ -2382,30 +2555,29 @@ fn tint_rect(buffer: &mut [u32], width: u32, height: u32, x0: i32, y0: i32, x1: 
         let row = y * width;
         for x in left..right {
             let index = (row + x) as usize;
-            buffer[index] = under_selection(buffer[index]);
+            buffer[index] = under_selection(buffer[index], theme);
         }
     }
 }
 
 /// Paper takes the selection color. Ink stays ink. The gray edge of a letter mixes.
-fn under_selection(pixel: u32) -> u32 {
-    let r = (pixel >> 16) & 255;
-    let g = (pixel >> 8) & 255;
-    let b = pixel & 255;
-    let light = (r + g + b) / 3;
-    let nr = (0xB9 * light + r * (255 - light)) / 255;
-    let ng = (0xD2 * light + g * (255 - light)) / 255;
-    let nb = (0xF5 * light + b * (255 - light)) / 255;
-    (nr << 16) | (ng << 8) | nb
+fn under_selection(pixel: u32, theme: Theme) -> u32 {
+    let light = (((pixel >> 16) & 255) + ((pixel >> 8) & 255) + (pixel & 255)) / 3;
+    let paper = match theme {
+        Theme::Dark => 255 - light,
+        Theme::Light => light,
+    };
+    mix(pixel, theme.selected(), paper)
 }
 
-fn ink(bg: u32, alpha: u8) -> u32 {
-    let a = alpha as u32;
-    let inv = 255 - a;
-    let r = (INK_R * a + ((bg >> 16) & 255) * inv) / 255;
-    let g = (INK_G * a + ((bg >> 8) & 255) * inv) / 255;
-    let b = (INK_B * a + (bg & 255) * inv) / 255;
-    (r << 16) | (g << 8) | b
+/// `amount` runs from 0, all `under`, to 255, all `over`.
+fn mix(under: u32, over: u32, amount: u32) -> u32 {
+    let channel = |shift: u32| {
+        let a = (under >> shift) & 255;
+        let b = (over >> shift) & 255;
+        ((b * amount + a * (255 - amount)) / 255) << shift
+    };
+    channel(16) | channel(8) | channel(0)
 }
 
 fn load_font(path: &str) -> Font {
@@ -2462,6 +2634,7 @@ fn main() {
     let marks = mark_paragraphs(&words);
     let event_loop = EventLoop::new().expect("the desktop has no event loop");
     let mut app = App {
+        theme: Theme::Dark,
         cover,
         words,
         marks,
@@ -2595,7 +2768,7 @@ mod tests {
         let marks = mark_paragraphs("To");
         let page = laid("To", 0, &faces, &marks, 400, 80);
         let mut rasters = HashMap::new();
-        let picture = stamp(&page, &faces, &mut rasters);
+        let picture = stamp(&page, &faces, &mut rasters, Theme::Light);
         let mut buffer = vec![0u32; 400 * 80];
         blit_picture(
             &mut buffer,
@@ -2608,7 +2781,7 @@ mod tests {
             0.0,
         );
         let rows: Vec<usize> = (0..80)
-            .filter(|y| (0..400).any(|x| buffer[y * 400 + x] != PAPER))
+            .filter(|y| (0..400).any(|x| buffer[y * 400 + x] != Theme::Light.paper()))
             .collect();
         let baseline = (page.margin_y + page.lines[0].ascent).round() as usize;
         assert!(!rows.is_empty(), "T drew nothing");
@@ -2721,10 +2894,10 @@ Into the woods young Actaeon unleashed\n\n";
         assert!(again.end >= page.end);
         let mut rasters = HashMap::new();
         let warm = Instant::now();
-        let _ = stamp(&page, &faces, &mut rasters);
-        let _ = stamp(&next, &faces, &mut rasters);
+        let _ = stamp(&page, &faces, &mut rasters, Theme::Light);
+        let _ = stamp(&next, &faces, &mut rasters, Theme::Light);
         let third = laid(&words, next.end, &faces, &marks, 960, 600);
-        let _ = stamp(&third, &faces, &mut rasters);
+        let _ = stamp(&third, &faces, &mut rasters, Theme::Light);
         let late = laid(&words, words.len() / 2, &faces, &marks, 960, 600);
         let back = before(&words, late.end, &faces, &marks, 960, 600)
             .expect("a page in the middle, from the far side");
@@ -2894,8 +3067,32 @@ Into the woods young Actaeon unleashed\n\n";
 
     #[test]
     fn selection_color_replaces_paper_and_leaves_ink() {
-        assert_eq!(under_selection(PAPER), 0x00B9_D2_F5);
-        assert_eq!(under_selection(0), 0);
+        for theme in [Theme::Dark, Theme::Light] {
+            assert_eq!(under_selection(theme.paper(), theme), theme.selected());
+            assert_eq!(under_selection(theme.ink(), theme), theme.ink());
+        }
+    }
+
+    #[test]
+    fn a_page_has_no_edge_against_the_window() {
+        let loaded = Loaded::new();
+        let faces = loaded.faces();
+        let words = "Hello";
+        let marks = mark_paragraphs(words);
+        let page = laid(words, 0, &faces, &marks, 400, 120);
+        let mut rasters = HashMap::new();
+        for theme in [Theme::Dark, Theme::Light] {
+            let picture = stamp(&page, &faces, &mut rasters, theme);
+            let (w, h) = (page.width as usize, page.height as usize);
+            for y in 0..h {
+                assert_eq!(picture[y * w], theme.paper());
+                assert_eq!(picture[y * w + w - 1], theme.paper());
+            }
+            assert!(picture[..w].iter().all(|pixel| *pixel == theme.paper()));
+            assert!(picture[(h - 1) * w..].iter().all(|pixel| *pixel == theme.paper()));
+            assert!(picture.contains(&theme.ink()), "no letters in {theme:?}");
+        }
+        assert_eq!(Theme::Dark.other().other(), Theme::Dark);
     }
 
     #[test]
@@ -2906,9 +3103,9 @@ Into the woods young Actaeon unleashed\n\n";
         let marks = mark_paragraphs(words);
         let mut page = laid(words, 0, &faces, &marks, 400, 120);
         let mut rasters = HashMap::new();
-        page.picture = stamp(&page, &faces, &mut rasters);
+        page.picture = stamp(&page, &faces, &mut rasters, Theme::Light);
         let mut buffer = vec![0u32; 400 * 120];
-        blit_sheet(&mut buffer, 400, 120, &page, 0.0, 0.0, Some((0, words.len())));
+        blit_sheet(&mut buffer, 400, 120, &page, 0.0, 0.0, Some((0, words.len())), Theme::Light);
         let run = &selection_runs(&page, 0, words.len())[0];
         let left = run.x.round().max(0.0) as u32;
         let top = run.y.round().max(0.0) as u32;
@@ -2937,5 +3134,60 @@ Into the woods young Actaeon unleashed\n\n";
         assert!(shift > step);
         let still = (from - step) + ((to - step) - (from - step)) * ease_out(t);
         assert!((still - (shift - step)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_switch_redraws_what_shows_before_what_is_hidden() {
+        let loaded = Loaded::new();
+        let faces = loaded.faces();
+        let words = "Hello";
+        let marks = mark_paragraphs(words);
+        let mut rasters = HashMap::new();
+        let mut draw = |page: &mut Page, theme: Theme| {
+            stamp_page(
+                page,
+                &loaded.roman,
+                &loaded.italic,
+                &loaded.bold,
+                &loaded.bold_italic,
+                &mut rasters,
+                theme,
+            );
+        };
+        let mut dark = || {
+            let mut page = laid(words, 0, &faces, &marks, 400, 120);
+            assert_eq!(page.drawn_in, None);
+            draw(&mut page, Theme::Dark);
+            page
+        };
+        let mut spread = Spread {
+            width: 400,
+            height: 120,
+            scale_bits: 1.0f64.to_bits(),
+            current: dark(),
+            next: Some(dark()),
+            prev: Some(dark()),
+            staged_next: Some(dark()),
+            staged_prev: None,
+        };
+        assert!(spread.stale(Theme::Dark).is_none());
+
+        // At rest only the page in view has to change before the frame.
+        draw(spread.stale_on_screen(Theme::Light, 0.0).unwrap(), Theme::Light);
+        assert_eq!(spread.current.picture[0], Theme::Light.paper());
+        assert!(spread.stale_on_screen(Theme::Light, 0.0).is_none());
+
+        // A turn that starts at once must not show the old colors.
+        draw(spread.stale_on_screen(Theme::Light, 5.0).unwrap(), Theme::Light);
+        assert_eq!(spread.next.as_ref().unwrap().drawn_in, Some(Theme::Light));
+        assert!(spread.stale_on_screen(Theme::Light, 5.0).is_none());
+        assert!(spread.stale_on_screen(Theme::Light, -5.0).is_some());
+
+        let mut hidden = 0;
+        while let Some(page) = spread.stale(Theme::Light) {
+            draw(page, Theme::Light);
+            hidden += 1;
+        }
+        assert_eq!(hidden, 2);
     }
 }
