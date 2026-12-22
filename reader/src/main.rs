@@ -170,6 +170,9 @@ struct Spread {
     width: u32,
     height: u32,
     scale_bits: u64,
+    /// Where each page begins, from the front of the book through `current`. Pages
+    /// are only worked out front to back. Going back looks the start up here.
+    starts: Vec<usize>,
     current: Page,
     next: Option<Page>,
     prev: Option<Page>,
@@ -180,6 +183,11 @@ struct Spread {
 }
 
 impl Spread {
+    fn start_before(&self, start: usize) -> Option<usize> {
+        let index = self.starts.binary_search(&start).ok()?;
+        Some(self.starts[index.checked_sub(1)?])
+    }
+
     /// A page that shows at this shift but still has the other theme's colors.
     fn stale_on_screen(&mut self, theme: Theme, shift: f64) -> Option<&mut Page> {
         let beside = if shift > 0.0 {
@@ -246,8 +254,11 @@ struct App {
     surface: Option<Surface<Rc<Window>, Rc<Window>>>,
     cursor: (f64, f64),
     reading: bool,
-    /// Byte where the settled page begins. A resize keeps this place.
+    /// Byte where the settled page begins.
     place: usize,
+    /// Byte where the reader last turned to. A resize shows the page that holds it,
+    /// and does not move it, so returning to a size returns to the same page.
+    kept: usize,
     /// Pixels toward the next page. Positive slides the current page left.
     shift: f64,
     spread: Option<Spread>,
@@ -338,6 +349,41 @@ impl ApplicationHandler for App {
 }
 
 impl App {
+    fn new(cover: Cover, words: String) -> Self {
+        let marks = mark_paragraphs(&words);
+        Self {
+            theme: Theme::Dark,
+            cover,
+            words,
+            marks,
+            roman: load_font(ROMAN),
+            italic: load_font(ITALIC),
+            bold: load_font(BOLD),
+            bold_italic: load_font(BOLD_ITALIC),
+            window: None,
+            surface: None,
+            cursor: (0.0, 0.0),
+            reading: false,
+            place: 0,
+            kept: 0,
+            shift: 0.0,
+            spread: None,
+            glide: None,
+            goal: 0,
+            dragging: false,
+            quiet: None,
+            rasters: HashMap::new(),
+            anchor: None,
+            focus: None,
+            selecting: false,
+            select_by: SelectBy::Letter,
+            last_click: None,
+            mods: ModifiersState::empty(),
+            clipboard: None,
+            beam: false,
+        }
+    }
+
     fn open_if_cover_hit(&mut self) {
         if self.reading {
             return;
@@ -354,6 +400,7 @@ impl App {
         }
         self.reading = true;
         self.place = 0;
+        self.kept = 0;
         self.shift = 0.0;
         self.goal = 0;
         self.glide = None;
@@ -673,6 +720,10 @@ impl App {
             spread.staged_prev = None;
             let staged = spread.staged_next.take();
             self.place = spread.current.start;
+            self.kept = self.place;
+            if spread.starts.last().is_some_and(|last| *last < self.place) {
+                spread.starts.push(self.place);
+            }
             if let Some(page) = staged {
                 spread.next = Some(page);
                 return true;
@@ -713,58 +764,19 @@ impl App {
     }
 
     fn commit_back(&mut self) -> bool {
-        let fallback = {
-            let Some(spread) = &mut self.spread else {
-                return false;
-            };
-            let Some(prev) = spread.prev.take() else {
-                return false;
-            };
-            let left = std::mem::replace(&mut spread.current, prev);
-            spread.next = Some(left);
-            spread.staged_next = None;
-            let staged = spread.staged_prev.take();
-            self.place = spread.current.start;
-            if let Some(page) = staged {
-                spread.prev = Some(page);
-                return true;
-            }
-            let start = self.place;
-            if start == 0 {
-                spread.prev = None;
-                return true;
-            }
-            (start, spread.width, spread.height, spread.scale_bits)
+        let Some(spread) = &mut self.spread else {
+            return false;
         };
-        let (start, width, height, bits) = fallback;
-        let scale = f64::from_bits(bits);
-        let (_, _, page_w, page_h) = sheet_box(width, height, scale);
-        let mut prev = page_before(
-            &self.words,
-            start,
-            &self.roman,
-            &self.italic,
-            &self.bold,
-            &self.bold_italic,
-            &self.marks,
-            page_w,
-            page_h,
-            scale,
-        );
-        if let Some(page) = &mut prev {
-            stamp_page(
-                page,
-                &self.roman,
-                &self.italic,
-                &self.bold,
-                &self.bold_italic,
-                &mut self.rasters,
-                self.theme,
-            );
-        }
-        if let Some(spread) = &mut self.spread {
-            spread.prev = prev;
-        }
+        let Some(prev) = spread.prev.take() else {
+            return false;
+        };
+        let left = std::mem::replace(&mut spread.current, prev);
+        spread.next = Some(left);
+        spread.staged_next = None;
+        spread.prev = spread.staged_prev.take();
+        self.place = spread.current.start;
+        self.kept = self.place;
+        self.ensure_prev();
         true
     }
 
@@ -878,9 +890,25 @@ impl App {
         self.glide = None;
         self.goal = 0;
         self.dragging = false;
+        let (_, _, page_w, page_h) = sheet_box(width, height, scale);
+        let faces = Faces {
+            roman: &self.roman,
+            italic: &self.italic,
+            bold: &self.bold,
+            bold_italic: &self.bold_italic,
+        };
+        let starts = page_starts(
+            &self.words,
+            self.kept,
+            &faces,
+            &self.marks,
+            page_w,
+            page_h,
+            scale,
+        );
         let mut current = layout_sheet(
             &self.words,
-            self.place,
+            starts[starts.len() - 1],
             &self.roman,
             &self.italic,
             &self.bold,
@@ -906,23 +934,6 @@ impl App {
         } else {
             None
         };
-        let (_, _, page_w, page_h) = sheet_box(width, height, scale);
-        let mut prev = if current.start > 0 {
-            page_before(
-                &self.words,
-                current.start,
-                &self.roman,
-                &self.italic,
-                &self.bold,
-                &self.bold_italic,
-                &self.marks,
-                page_w,
-                page_h,
-                scale,
-            )
-        } else {
-            None
-        };
         stamp_page(
             &mut current,
             &self.roman,
@@ -943,28 +954,19 @@ impl App {
                 self.theme,
             );
         }
-        if let Some(page) = &mut prev {
-            stamp_page(
-                page,
-                &self.roman,
-                &self.italic,
-                &self.bold,
-                &self.bold_italic,
-                &mut self.rasters,
-                self.theme,
-            );
-        }
         self.place = current.start;
         self.spread = Some(Spread {
             width,
             height,
             scale_bits: bits,
+            starts,
             current,
             next,
-            prev,
+            prev: None,
             staged_next: None,
             staged_prev: None,
         });
+        self.ensure_prev();
     }
 
     fn sheet_step(&self) -> f64 {
@@ -1094,47 +1096,13 @@ impl App {
             if spread.staged_prev.is_some() {
                 return None;
             }
-            let prev = spread.prev.as_ref()?;
-            (prev.start > 0).then_some(prev.start)
+            spread.start_before(spread.prev.as_ref()?.start)
         }) else {
             return;
         };
-        let (width, height, scale) = {
-            let Some(spread) = &self.spread else {
-                return;
-            };
-            (
-                spread.width,
-                spread.height,
-                f64::from_bits(spread.scale_bits),
-            )
-        };
-        let (_, _, page_w, page_h) = sheet_box(width, height, scale);
-        let Some(mut prev) = page_before(
-            &self.words,
-            start,
-            &self.roman,
-            &self.italic,
-            &self.bold,
-            &self.bold_italic,
-            &self.marks,
-            page_w,
-            page_h,
-            scale,
-        ) else {
-            return;
-        };
-        stamp_page(
-            &mut prev,
-            &self.roman,
-            &self.italic,
-            &self.bold,
-            &self.bold_italic,
-            &mut self.rasters,
-            self.theme,
-        );
+        let page = self.layout_at(start);
         if let Some(spread) = &mut self.spread {
-            spread.staged_prev = Some(prev);
+            spread.staged_prev = page;
         }
     }
 
@@ -1168,46 +1136,17 @@ impl App {
     }
 
     fn ensure_prev(&mut self) {
-        if self.place == 0
-            || self
-                .spread
-                .as_ref()
-                .is_some_and(|spread| spread.prev.is_some())
-        {
-            return;
-        }
-        let Some(spread) = &self.spread else {
+        let Some(start) = self.spread.as_ref().and_then(|spread| {
+            if spread.prev.is_some() {
+                return None;
+            }
+            spread.start_before(spread.current.start)
+        }) else {
             return;
         };
-        let width = spread.width;
-        let height = spread.height;
-        let scale = f64::from_bits(spread.scale_bits);
-        let (_, _, page_w, page_h) = sheet_box(width, height, scale);
-        let mut prev = page_before(
-            &self.words,
-            self.place,
-            &self.roman,
-            &self.italic,
-            &self.bold,
-            &self.bold_italic,
-            &self.marks,
-            page_w,
-            page_h,
-            scale,
-        );
-        if let Some(page) = &mut prev {
-            stamp_page(
-                page,
-                &self.roman,
-                &self.italic,
-                &self.bold,
-                &self.bold_italic,
-                &mut self.rasters,
-                self.theme,
-            );
-        }
+        let page = self.layout_at(start);
         if let Some(spread) = &mut self.spread {
-            spread.prev = prev;
+            spread.prev = page;
         }
     }
 
@@ -1665,7 +1604,7 @@ fn layout_page(
 ) -> Page {
     let frame = frame_for(faces.roman, width, height, scale);
     let start = floor_char(words, start.min(words.len()));
-    let (lines, end) = break_lines(words, start, &frame, faces, marks, frame.room, usize::MAX);
+    let (lines, end) = break_lines(words, start, &frame, faces, marks);
     Page {
         start,
         end,
@@ -1679,66 +1618,28 @@ fn layout_page(
     }
 }
 
-fn page_before(
+/// Where every page begins, front to back, through the page that holds `through`.
+/// Each page starts exactly where the one before it stopped, so no word can fall
+/// between two pages or land on both.
+fn page_starts(
     words: &str,
-    start: usize,
-    roman: &Font,
-    italic: &Font,
-    bold: &Font,
-    bold_italic: &Font,
+    through: usize,
+    faces: &Faces,
     marks: &[Mark],
     width: u32,
     height: u32,
     scale: f64,
-) -> Option<Page> {
-    let faces = Faces {
-        roman,
-        italic,
-        bold,
-        bold_italic,
-    };
-    if start == 0 {
-        return None;
-    }
+) -> Vec<usize> {
     let frame = frame_for(faces.roman, width, height, scale);
-    let mut window = 8 * 1024;
-    let mut seen = usize::MAX;
+    let mut starts = vec![0];
+    let mut at = 0;
     loop {
-        let from = source_line_start(words, floor_char(words, start.saturating_sub(window)));
-        if from == seen {
-            return Some(layout_page(words, 0, &faces, marks, width, height, scale));
+        let (_, end) = break_lines(words, at, &frame, faces, marks);
+        if end <= at || end > through || end >= words.len() {
+            return starts;
         }
-        seen = from;
-        let (lines, _) = break_lines(words, from, &frame, &faces, marks, f32::MAX, start);
-        if lines.is_empty() {
-            if from == 0 {
-                return None;
-            }
-            window = window.saturating_mul(2).max(start);
-            continue;
-        }
-        let mut used = 0.0f32;
-        let mut from_idx = lines.len();
-        for index in (0..lines.len()).rev() {
-            let line_h = lines[index].line_h;
-            if from_idx != lines.len() && used + line_h > frame.room + 0.5 {
-                break;
-            }
-            used += line_h;
-            from_idx = index;
-        }
-        if from_idx > 0 || from == 0 {
-            return Some(layout_page(
-                words,
-                lines[from_idx].at,
-                &faces,
-                marks,
-                width,
-                height,
-                scale,
-            ));
-        }
-        window = window.saturating_mul(2).max(start);
+        starts.push(end);
+        at = end;
     }
 }
 
@@ -1748,11 +1649,14 @@ fn break_lines(
     frame: &Frame,
     faces: &Faces,
     marks: &[Mark],
-    max_height: f32,
-    stop_before: usize,
 ) -> (Vec<Line>, usize) {
+    let max_height = frame.room;
     let looks = looks_for(frame, faces);
-    let mut widths: HashMap<(bool, bool, u32, char), f32> = HashMap::new();
+    // This runs for every letter, so plain letters skip the hashing.
+    let mut plain = [[f32::NAN; 128]; 8];
+    let mut widths: HashMap<(usize, char), f32> = HashMap::new();
+    let mut here = role_at(marks, start);
+    let mut ahead = marks.partition_point(|mark| mark.at <= start);
     let mut lines = Vec::new();
     let mut line: Vec<Tok> = Vec::new();
     let mut line_w = 0.0f32;
@@ -1764,9 +1668,6 @@ fn break_lines(
     for ch in words[start..].chars() {
         let at = byte;
         byte += ch.len_utf8();
-        if at >= stop_before {
-            return (lines, at);
-        }
         if ch == '\r' {
             continue;
         }
@@ -1801,17 +1702,28 @@ fn break_lines(
             continue;
         }
 
-        let role = role_at(&marks, at);
+        while let Some(mark) = marks.get(ahead).filter(|mark| mark.at <= at) {
+            here = mark.role;
+            ahead += 1;
+        }
+        let role = here;
         let look = &looks[role as usize];
-        let px_bits = look.px.to_bits();
-        let w = *widths
-            .entry((look.bold, italic_on, px_bits, ch))
-            .or_insert_with(|| {
-                faces
-                    .pick(look.bold, italic_on)
-                    .metrics(ch, look.px)
-                    .advance_width
-            });
+        let style = role as usize * 2 + italic_on as usize;
+        let measure = || {
+            faces
+                .pick(look.bold, italic_on)
+                .metrics(ch, look.px)
+                .advance_width
+        };
+        let w = if ch.is_ascii() {
+            let slot = &mut plain[style][ch as usize];
+            if slot.is_nan() {
+                *slot = measure();
+            }
+            *slot
+        } else {
+            *widths.entry((style, ch)).or_insert_with(measure)
+        };
         if ch != ' ' && line_w + w > frame.measure && !line.is_empty() {
             let begin = line_at.unwrap_or(at);
             if let Some(space) = last_space {
@@ -2085,14 +1997,6 @@ fn floor_char(words: &str, mut index: usize) -> usize {
         index -= 1;
     }
     index
-}
-
-fn source_line_start(words: &str, index: usize) -> usize {
-    let index = floor_char(words, index.min(words.len()));
-    match words[..index].rfind('\n') {
-        Some(newline) => newline + 1,
-        None => 0,
-    }
 }
 
 fn stamp_page(
@@ -2631,38 +2535,8 @@ fn load_book() -> (Cover, String) {
 
 fn main() {
     let (cover, words) = load_book();
-    let marks = mark_paragraphs(&words);
     let event_loop = EventLoop::new().expect("the desktop has no event loop");
-    let mut app = App {
-        theme: Theme::Dark,
-        cover,
-        words,
-        marks,
-        roman: load_font(ROMAN),
-        italic: load_font(ITALIC),
-        bold: load_font(BOLD),
-        bold_italic: load_font(BOLD_ITALIC),
-        window: None,
-        surface: None,
-        cursor: (0.0, 0.0),
-        reading: false,
-        place: 0,
-        shift: 0.0,
-        spread: None,
-        glide: None,
-        goal: 0,
-        dragging: false,
-        quiet: None,
-        rasters: HashMap::new(),
-        anchor: None,
-        focus: None,
-        selecting: false,
-        select_by: SelectBy::Letter,
-        last_click: None,
-        mods: ModifiersState::empty(),
-        clipboard: None,
-        beam: false,
-    };
+    let mut app = App::new(cover, words);
     event_loop.run_app(&mut app).expect("the window stopped");
 }
 
@@ -2708,26 +2582,8 @@ mod tests {
         layout_page(words, start, faces, marks, width, height, 1.0)
     }
 
-    fn before(
-        words: &str,
-        start: usize,
-        faces: &Faces,
-        marks: &[Mark],
-        width: u32,
-        height: u32,
-    ) -> Option<Page> {
-        page_before(
-            words,
-            start,
-            faces.roman,
-            faces.italic,
-            faces.bold,
-            faces.bold_italic,
-            marks,
-            width,
-            height,
-            1.0,
-        )
+    fn starts(words: &str, faces: &Faces, marks: &[Mark], width: u32, height: u32) -> Vec<usize> {
+        page_starts(words, words.len(), faces, marks, width, height, 1.0)
     }
 
     #[test]
@@ -2809,13 +2665,8 @@ mod tests {
         assert!(page.end < words.len());
         let next = laid(&words, page.end, &faces, &marks, 400, 200);
         assert_eq!(next.start, page.end);
-        let back = before(&words, next.start, &faces, &marks, 400, 200).expect("a previous page");
-        assert_eq!(back.start, page.start);
-        assert_eq!(back.end, page.end);
-        let third = laid(&words, next.end, &faces, &marks, 400, 200);
-        let back_two = before(&words, third.start, &faces, &marks, 400, 200).expect("page two");
-        assert_eq!(back_two.start, next.start);
-        assert_eq!(back_two.end, next.end);
+        let starts = starts(&words, &faces, &marks, 400, 200);
+        assert_eq!(starts[..3], [page.start, next.start, next.end]);
     }
 
     #[test]
@@ -2899,10 +2750,7 @@ Into the woods young Actaeon unleashed\n\n";
         let third = laid(&words, next.end, &faces, &marks, 960, 600);
         let _ = stamp(&third, &faces, &mut rasters, Theme::Light);
         let late = laid(&words, words.len() / 2, &faces, &marks, 960, 600);
-        let back = before(&words, late.end, &faces, &marks, 960, 600)
-            .expect("a page in the middle, from the far side");
-        assert!(back.end > back.start);
-        assert!(back.end <= late.end);
+        assert!(late.end > late.start);
         let turn = warm.elapsed();
         assert!(
             turn < Duration::from_millis(80),
@@ -3164,6 +3012,7 @@ Into the woods young Actaeon unleashed\n\n";
             width: 400,
             height: 120,
             scale_bits: 1.0f64.to_bits(),
+            starts: vec![0],
             current: dark(),
             next: Some(dark()),
             prev: Some(dark()),
@@ -3189,5 +3038,116 @@ Into the woods young Actaeon unleashed\n\n";
             hidden += 1;
         }
         assert_eq!(hidden, 2);
+    }
+
+    /// Headings, verse, italics, blank lines, and paragraphs long enough to cross a page.
+    fn small_book() -> String {
+        let mut book = String::new();
+        for chapter in 1..=6 {
+            book += &format!("CHAPTER {chapter}\n\nThe Title of Part {chapter}\n\n");
+            for part in 0..5 {
+                for n in 0..(20 + part * 37) {
+                    book += &format!("word{chapter}x{part}x{n} ‹slanted› ");
+                }
+                book += "\n\na line of verse\nand another under it\n\n";
+            }
+        }
+        book
+    }
+
+    fn app_with(words: String) -> App {
+        App::new(
+            Cover {
+                width: 1,
+                height: 1,
+                pixels: vec![0],
+            },
+            words,
+        )
+    }
+
+    fn drawn(page: &Page) -> String {
+        page.lines
+            .iter()
+            .flat_map(|line| line.glyphs.iter().map(|glyph| glyph.ch))
+            .filter(|ch| !ch.is_whitespace())
+            .collect()
+    }
+
+    #[test]
+    fn going_back_shows_the_same_pages_as_going_forward() {
+        let words = small_book();
+        let whole: String = words
+            .chars()
+            .filter(|ch| !ch.is_whitespace() && *ch != '\u{2039}' && *ch != '\u{203a}')
+            .collect();
+        for (width, height) in [(500, 420), (640, 700)] {
+            let mut app = app_with(words.clone());
+            app.ensure_spread(width, height, 1.0);
+            let page = |app: &App| {
+                let current = &app.spread.as_ref().unwrap().current;
+                (current.start, current.end, drawn(current))
+            };
+            let mut forward = vec![page(&app)];
+            while app.commit_forward() {
+                // Every third turn has the far page ready, as a slow reader would.
+                if forward.len() % 3 == 0 {
+                    app.stage_after_next();
+                }
+                forward.push(page(&app));
+            }
+            assert!(forward.len() > 10, "only {} pages", forward.len());
+            let seen: String = forward.iter().map(|(_, _, text)| text.as_str()).collect();
+            assert_eq!(seen, whole, "a letter was lost or repeated going forward");
+
+            let mut back = vec![page(&app)];
+            while app.commit_back() {
+                if back.len() % 3 == 0 {
+                    app.stage_before_prev();
+                }
+                back.push(page(&app));
+            }
+            back.reverse();
+            assert_eq!(back, forward);
+        }
+    }
+
+    #[test]
+    fn a_resize_keeps_the_reader_on_the_same_words() {
+        let mut app = app_with(small_book());
+        app.ensure_spread(500, 420, 1.0);
+        for _ in 0..7 {
+            assert!(app.commit_forward());
+        }
+        let reading = app.place;
+        for (width, height) in [(640, 700), (420, 380), (900, 600)] {
+            app.ensure_spread(width, height, 1.0);
+            let spread = app.spread.as_ref().unwrap();
+            assert!(spread.current.start <= reading && reading < spread.current.end);
+            assert_eq!(spread.prev.as_ref().unwrap().end, spread.current.start);
+        }
+        app.ensure_spread(500, 420, 1.0);
+        assert_eq!(app.place, reading, "the first size came back to another page");
+    }
+
+    #[test]
+    fn the_whole_book_is_on_its_pages_once() {
+        let (_cover, words) = load_book();
+        let loaded = Loaded::new();
+        let faces = loaded.faces();
+        let marks = mark_paragraphs(&words);
+        let starts = starts(&words, &faces, &marks, 713, 1080);
+        let mut seen = 0;
+        for (index, start) in starts.iter().enumerate() {
+            let page = laid(&words, *start, &faces, &marks, 713, 1080);
+            let next = starts.get(index + 1).copied().unwrap_or(words.len());
+            assert_eq!(page.end, next, "page {index} does not meet the next one");
+            seen += drawn(&page).chars().count();
+        }
+        let whole = words
+            .chars()
+            .filter(|ch| !ch.is_whitespace() && *ch != '\u{2039}' && *ch != '\u{203a}')
+            .count();
+        assert_eq!(seen, whole);
     }
 }
