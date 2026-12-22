@@ -1,6 +1,7 @@
 // One black window. The Bruno cover stands in the first place of the shelf.
 // A click on that cover opens a white page, centered in the black window.
 // The wheel and the arrow keys turn that page sideways.
+// A drag across the words selects them. Ctrl+C copies that selection.
 // The path is fixed on purpose: this step shows one book, not a shelf of choices.
 
 use std::collections::HashMap;
@@ -9,6 +10,7 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use arboard::{Clipboard, LinuxClipboardKind, SetExtLinux};
 use fontdue::{Font, FontSettings};
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
@@ -17,9 +19,9 @@ use winit::event::{
     ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::wayland::WindowAttributesExtWayland;
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 const BOOK: &str = concat!(env!("HOME"), "/Desktop/Giordano Bruno.nox");
 const ROMAN: &str = "/usr/share/fonts/noto/NotoSerif-Regular.ttf";
@@ -54,6 +56,9 @@ struct Placed {
     italic: bool,
     ch: char,
     x: f32,
+    w: f32,
+    /// Byte of this letter in the book. Carets and copying use it.
+    at: usize,
 }
 
 struct Line {
@@ -145,6 +150,22 @@ struct Glide {
     duration: Duration,
 }
 
+/// How far a click grows. A drag keeps the unit of the click that started it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectBy {
+    Letter,
+    Word,
+    Paragraph,
+}
+
+#[derive(Clone, Copy)]
+struct Click {
+    at: Instant,
+    x: f64,
+    y: f64,
+    n: u8,
+}
+
 struct App {
     cover: Cover,
     words: String,
@@ -169,6 +190,16 @@ struct App {
     dragging: bool,
     quiet: Option<Instant>,
     rasters: HashMap<(bool, bool, u32, char), Raster>,
+    /// The two ends of the selection, as bytes into `words`. Order follows the drag.
+    anchor: Option<usize>,
+    focus: Option<usize>,
+    selecting: bool,
+    select_by: SelectBy,
+    last_click: Option<Click>,
+    mods: ModifiersState,
+    clipboard: Option<Clipboard>,
+    /// The pointer is an I-beam. Remembered so a move does not reset it every time.
+    beam: bool,
 }
 
 struct Raster {
@@ -214,14 +245,20 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
+                self.aim();
+                self.drag_selection();
             }
             WindowEvent::MouseInput {
-                state: ElementState::Pressed,
+                state,
                 button: MouseButton::Left,
                 ..
-            } => self.open_if_cover_hit(),
+            } => match state {
+                ElementState::Pressed => self.press_left(),
+                ElementState::Released => self.release_left(),
+            },
+            WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
             WindowEvent::MouseWheel { delta, phase, .. } => self.turn_page(delta, phase),
-            WindowEvent::KeyboardInput { event, .. } => self.arrow_page(event),
+            WindowEvent::KeyboardInput { event, .. } => self.on_key(event),
             WindowEvent::RedrawRequested => self.redraw(),
             _ => {}
         }
@@ -676,7 +713,9 @@ impl App {
                 self.cross_pages();
             }
             self.clamp_shift();
+            self.aim();
         }
+        let selected = if self.reading { self.selection() } else { None };
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
@@ -698,6 +737,7 @@ impl App {
                 &spread.current,
                 here,
                 page_y,
+                selected,
             );
             if shift > 0.0 {
                 if let Some(next) = &spread.next {
@@ -708,6 +748,7 @@ impl App {
                         next,
                         ahead,
                         page_y,
+                        selected,
                     );
                 }
             } else if shift < 0.0 {
@@ -719,6 +760,7 @@ impl App {
                         prev,
                         behind,
                         page_y,
+                        selected,
                     );
                 }
             }
@@ -1098,6 +1140,165 @@ impl App {
         }
         if self.shift > max {
             self.shift = max;
+        }
+    }
+
+    fn press_left(&mut self) {
+        if !self.reading {
+            self.open_if_cover_hit();
+            return;
+        }
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let size = window.inner_size();
+        self.ensure_spread(size.width, size.height, window.scale_factor());
+        let Some(at) = self.caret_at_cursor() else {
+            self.anchor = None;
+            self.focus = None;
+            self.selecting = false;
+            self.last_click = None;
+            window.request_redraw();
+            return;
+        };
+        let n = self.note_click();
+        self.select_by = match n {
+            2 => SelectBy::Word,
+            3 => SelectBy::Paragraph,
+            _ => SelectBy::Letter,
+        };
+        self.anchor = Some(at);
+        self.focus = Some(at);
+        self.selecting = true;
+        window.request_redraw();
+    }
+
+    fn release_left(&mut self) {
+        if !self.selecting {
+            return;
+        }
+        self.selecting = false;
+        // Middle-click paste reads the primary selection. Ctrl+C is separate.
+        self.publish(LinuxClipboardKind::Primary);
+    }
+
+    fn drag_selection(&mut self) {
+        if !self.selecting {
+            return;
+        }
+        let Some(at) = self.caret_at_cursor() else {
+            return;
+        };
+        if self.focus == Some(at) {
+            return;
+        }
+        self.focus = Some(at);
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn on_key(&mut self, event: KeyEvent) {
+        if event.state != ElementState::Pressed {
+            return;
+        }
+        let copy = self.mods.control_key()
+            && !self.mods.alt_key()
+            && matches!(&event.logical_key, Key::Character(text) if text.eq_ignore_ascii_case("c"));
+        if copy {
+            self.publish(LinuxClipboardKind::Clipboard);
+            return;
+        }
+        self.arrow_page(event);
+    }
+
+    /// One, two, three: a letter, the word around it, the paragraph around it.
+    /// The next click in the same spot starts over. A click elsewhere starts at one.
+    fn note_click(&mut self) -> u8 {
+        let scale = self
+            .window
+            .as_ref()
+            .map(|window| window.scale_factor())
+            .unwrap_or(1.0);
+        let slop = (12.0 * sane_scale(scale)).max(8.0);
+        let (x, y) = self.cursor;
+        let now = Instant::now();
+        let n = match self.last_click {
+            Some(prev)
+                if now.duration_since(prev.at) < Duration::from_millis(400)
+                    && (prev.x - x).abs() <= slop
+                    && (prev.y - y).abs() <= slop =>
+            {
+                prev.n % 3 + 1
+            }
+            _ => 1,
+        };
+        self.last_click = Some(Click { at: now, x, y, n });
+        n
+    }
+
+    fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        let focus = self.focus?;
+        selection_range(&self.words, anchor, focus, self.select_by)
+    }
+
+    fn caret_at_cursor(&self) -> Option<usize> {
+        let window = self.window.as_ref()?;
+        let size = window.inner_size();
+        let (page_x, page_y, _, _) = sheet_box(size.width, size.height, window.scale_factor());
+        let step = turn_step(size.width, page_x);
+        let (here, ahead, behind) = neighbor_x(page_x, step, self.shift);
+        let spread = self.spread.as_ref()?;
+        let (cx, cy) = self.cursor;
+        if let Some(at) = page_hit(&spread.current, here, page_y, cx, cy) {
+            return Some(at);
+        }
+        if self.shift > 0.0 {
+            if let Some(next) = &spread.next {
+                return page_hit(next, ahead, page_y, cx, cy);
+            }
+        } else if self.shift < 0.0 {
+            if let Some(prev) = &spread.prev {
+                return page_hit(prev, behind, page_y, cx, cy);
+            }
+        }
+        None
+    }
+
+    fn aim(&mut self) {
+        let over = self.reading && self.caret_at_cursor().is_some();
+        if over == self.beam {
+            return;
+        }
+        self.beam = over;
+        if let Some(window) = &self.window {
+            window.set_cursor(if over {
+                CursorIcon::Text
+            } else {
+                CursorIcon::Default
+            });
+        }
+    }
+
+    fn publish(&mut self, kind: LinuxClipboardKind) {
+        let Some((lo, hi)) = self.selection() else {
+            return;
+        };
+        let text = selected_text(&self.words, lo, hi);
+        if text.is_empty() {
+            return;
+        }
+        if self.clipboard.is_none() {
+            self.clipboard = Clipboard::new().ok();
+        }
+        let Some(clipboard) = self.clipboard.as_mut() else {
+            return;
+        };
+        // Owning the clipboard would freeze the window until the next copy.
+        // The setter hands the text to a short-lived process and returns.
+        if let Err(err) = clipboard.set().clipboard(kind).text(text) {
+            eprintln!("clipboard: {err}");
         }
     }
 }
@@ -1589,6 +1790,8 @@ fn emit(
             italic: tok.italic,
             ch: tok.ch,
             x,
+            w: tok.w,
+            at: tok.at,
         });
         x += tok.w;
     }
@@ -1782,6 +1985,7 @@ fn blit_sheet(
     page: &Page,
     origin_x: f64,
     origin_y: f64,
+    selected: Option<(usize, usize)>,
 ) {
     blit_picture(
         buffer,
@@ -1793,6 +1997,9 @@ fn blit_sheet(
         origin_x,
         origin_y,
     );
+    if let Some((lo, hi)) = selected {
+        paint_selection(buffer, width, height, page, origin_x, origin_y, lo, hi);
+    }
 }
 
 fn blit_picture(
@@ -1953,6 +2160,245 @@ fn blit_glyph(
     }
 }
 
+/// A selection is a byte span. Letter mode uses the two carets. Word and paragraph
+/// mode grow both ends out to the unit under each caret, then take the outside edges.
+fn selection_range(
+    words: &str,
+    anchor: usize,
+    focus: usize,
+    by: SelectBy,
+) -> Option<(usize, usize)> {
+    let (lo, hi) = match by {
+        SelectBy::Letter => (anchor.min(focus), anchor.max(focus)),
+        SelectBy::Word => {
+            let (a0, a1) = word_bounds(words, anchor);
+            let (b0, b1) = word_bounds(words, focus);
+            (a0.min(b0), a1.max(b1))
+        }
+        SelectBy::Paragraph => {
+            let (a0, a1) = paragraph_bounds(words, anchor);
+            let (b0, b1) = paragraph_bounds(words, focus);
+            (a0.min(b0), a1.max(b1))
+        }
+    };
+    let lo = floor_char(words, lo.min(words.len()));
+    let hi = floor_char(words, hi.min(words.len()));
+    (lo < hi).then_some((lo, hi))
+}
+
+fn selected_text(words: &str, lo: usize, hi: usize) -> String {
+    let lo = floor_char(words, lo.min(hi).min(words.len()));
+    let mut hi = floor_char(words, hi.max(lo).min(words.len()));
+    if hi < lo {
+        hi = lo;
+    }
+    let mut out = String::with_capacity(hi - lo);
+    for ch in words[lo..hi].chars() {
+        if ch == '\u{2039}' || ch == '\u{203a}' || ch == '\r' {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// The caret is a boundary between letters. The click belongs to the nearer side
+/// of the glyph, measured across its advance, not across its ink.
+fn caret_on_page(page: &Page, x: f32, y: f32) -> usize {
+    if page.lines.is_empty() {
+        return page.start;
+    }
+    let mut top = page.margin_y;
+    for (index, line) in page.lines.iter().enumerate() {
+        let bottom = top + line.line_h;
+        let last = index + 1 == page.lines.len();
+        if y < bottom || last {
+            return caret_on_line(line, x - page.margin_x);
+        }
+        top = bottom;
+    }
+    page.end
+}
+
+fn caret_on_line(line: &Line, local_x: f32) -> usize {
+    for glyph in &line.glyphs {
+        if local_x < glyph.x + glyph.w * 0.5 {
+            return glyph.at;
+        }
+    }
+    match line.glyphs.last() {
+        Some(glyph) => glyph.at + glyph.ch.len_utf8(),
+        None => line.at,
+    }
+}
+
+fn page_hit(page: &Page, origin_x: f64, origin_y: f64, cx: f64, cy: f64) -> Option<usize> {
+    let x0 = origin_x.round();
+    let y0 = origin_y.round();
+    if cx < x0 || cy < y0 || cx >= x0 + page.width as f64 || cy >= y0 + page.height as f64 {
+        return None;
+    }
+    Some(caret_on_page(page, (cx - x0) as f32, (cy - y0) as f32))
+}
+
+struct Run {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+fn selection_runs(page: &Page, lo: usize, hi: usize) -> Vec<Run> {
+    if lo >= hi {
+        return Vec::new();
+    }
+    let mut runs = Vec::new();
+    let mut top = page.margin_y;
+    for line in &page.lines {
+        let mut run_x: Option<f32> = None;
+        let mut run_end = 0.0f32;
+        for glyph in &line.glyphs {
+            let inside = glyph.at >= lo && glyph.at < hi;
+            if inside {
+                if run_x.is_none() {
+                    run_x = Some(glyph.x);
+                }
+                run_end = glyph.x + glyph.w;
+            } else if let Some(start) = run_x.take() {
+                runs.push(Run {
+                    x: page.margin_x + start,
+                    y: top,
+                    w: run_end - start,
+                    h: line.line_h,
+                });
+            }
+        }
+        if let Some(start) = run_x {
+            runs.push(Run {
+                x: page.margin_x + start,
+                y: top,
+                w: run_end - start,
+                h: line.line_h,
+            });
+        }
+        top += line.line_h;
+    }
+    runs
+}
+
+fn word_bounds(words: &str, at: usize) -> (usize, usize) {
+    let at = floor_char(words, at.min(words.len()));
+    let seed = if char_at(words, at).is_some_and(|(_, ch)| is_word_char(ch)) {
+        at
+    } else if let Some((prev, ch)) = prev_char(words, at) {
+        if is_word_char(ch) {
+            prev
+        } else {
+            return (at, at);
+        }
+    } else {
+        return (at, at);
+    };
+    let mut start = seed;
+    while let Some((prev, ch)) = prev_char(words, start) {
+        if !is_word_char(ch) {
+            break;
+        }
+        start = prev;
+    }
+    let mut end = seed;
+    while let Some((next, ch)) = char_at(words, end) {
+        if !is_word_char(ch) {
+            break;
+        }
+        end = next + ch.len_utf8();
+    }
+    (start, end)
+}
+
+fn paragraph_bounds(words: &str, at: usize) -> (usize, usize) {
+    let at = floor_char(words, at.min(words.len()));
+    let start = words[..at]
+        .rfind("\n\n")
+        .map(|index| index + 2)
+        .unwrap_or(0);
+    let end = words[at..]
+        .find("\n\n")
+        .map(|index| at + index)
+        .unwrap_or(words.len());
+    (start, end)
+}
+
+fn is_word_char(ch: char) -> bool {
+    !ch.is_whitespace() && ch != '\u{2039}' && ch != '\u{203a}'
+}
+
+fn char_at(words: &str, at: usize) -> Option<(usize, char)> {
+    let at = floor_char(words, at.min(words.len()));
+    if at >= words.len() {
+        return None;
+    }
+    words[at..].chars().next().map(|ch| (at, ch))
+}
+
+fn prev_char(words: &str, at: usize) -> Option<(usize, char)> {
+    if at == 0 {
+        return None;
+    }
+    let mut index = at - 1;
+    while index > 0 && !words.is_char_boundary(index) {
+        index -= 1;
+    }
+    words[index..].chars().next().map(|ch| (index, ch))
+}
+
+/// The sheet is already ink on paper. Tinting that picture, where it is copied
+/// onto the window, leaves the raster alone while the pointer moves.
+fn paint_selection(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    page: &Page,
+    origin_x: f64,
+    origin_y: f64,
+    lo: usize,
+    hi: usize,
+) {
+    for run in selection_runs(page, lo, hi) {
+        let x0 = (origin_x + run.x as f64).round() as i32;
+        let y0 = (origin_y + run.y as f64).round() as i32;
+        let x1 = (origin_x + (run.x + run.w) as f64).round() as i32;
+        let y1 = (origin_y + (run.y + run.h) as f64).round() as i32;
+        tint_rect(buffer, width, height, x0, y0, x1, y1);
+    }
+}
+
+fn tint_rect(buffer: &mut [u32], width: u32, height: u32, x0: i32, y0: i32, x1: i32, y1: i32) {
+    let left = x0.max(0) as u32;
+    let top = y0.max(0) as u32;
+    let right = (x1.max(0) as u32).min(width);
+    let bottom = (y1.max(0) as u32).min(height);
+    for y in top..bottom {
+        let row = y * width;
+        for x in left..right {
+            let index = (row + x) as usize;
+            buffer[index] = under_selection(buffer[index]);
+        }
+    }
+}
+
+/// Paper takes the selection color. Ink stays ink. The gray edge of a letter mixes.
+fn under_selection(pixel: u32) -> u32 {
+    let r = (pixel >> 16) & 255;
+    let g = (pixel >> 8) & 255;
+    let b = pixel & 255;
+    let light = (r + g + b) / 3;
+    let nr = (0xB9 * light + r * (255 - light)) / 255;
+    let ng = (0xD2 * light + g * (255 - light)) / 255;
+    let nb = (0xF5 * light + b * (255 - light)) / 255;
+    (nr << 16) | (ng << 8) | nb
+}
+
 fn ink(bg: u32, alpha: u8) -> u32 {
     let a = alpha as u32;
     let inv = 255 - a;
@@ -2035,6 +2481,14 @@ fn main() {
         dragging: false,
         quiet: None,
         rasters: HashMap::new(),
+        anchor: None,
+        focus: None,
+        selecting: false,
+        select_by: SelectBy::Letter,
+        last_click: None,
+        mods: ModifiersState::empty(),
+        clipboard: None,
+        beam: false,
     };
     event_loop.run_app(&mut app).expect("the window stopped");
 }
@@ -2334,6 +2788,143 @@ Into the woods young Actaeon unleashed\n\n";
         let duration = glide_duration(remaining, slow, step);
         let per_step = TURN.as_secs_f64() * 1.2;
         assert!((duration.as_secs_f64() - per_step).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_pointer_selects_the_letter_it_lands_on() {
+        let loaded = Loaded::new();
+        let faces = loaded.faces();
+        let words = "Hello";
+        let marks = mark_paragraphs(words);
+        let page = laid(words, 0, &faces, &marks, 400, 120);
+        let line = &page.lines[0];
+        let y = page.margin_y + line.line_h * 0.5;
+        let first = &line.glyphs[0];
+        assert_eq!(first.ch, 'H');
+        assert_eq!(first.at, 0);
+        assert_eq!(
+            caret_on_page(&page, page.margin_x + first.x + 0.1, y),
+            first.at
+        );
+        let second = &line.glyphs[1];
+        assert_eq!(
+            caret_on_page(&page, page.margin_x + first.x + first.w - 0.1, y),
+            second.at
+        );
+        let last = line.glyphs.last().unwrap();
+        assert_eq!(
+            caret_on_page(&page, page.margin_x + last.x + last.w - 0.1, y),
+            last.at + last.ch.len_utf8()
+        );
+        let runs = selection_runs(&page, 0, words.len());
+        assert_eq!(runs.len(), 1);
+        let width = line.glyphs.iter().map(|glyph| glyph.w).sum::<f32>();
+        assert!((runs[0].w - width).abs() < 0.1);
+        assert!((runs[0].y - page.margin_y).abs() < 0.1);
+    }
+
+    #[test]
+    fn italic_brackets_are_not_what_gets_copied() {
+        let loaded = Loaded::new();
+        let faces = loaded.faces();
+        let words = "A ‹b› c";
+        let marks = mark_paragraphs(words);
+        let page = laid(words, 0, &faces, &marks, 400, 120);
+        let glyph = page.lines[0]
+            .glyphs
+            .iter()
+            .find(|glyph| glyph.ch == 'b')
+            .unwrap();
+        assert_eq!(glyph.at, words.find('b').unwrap());
+        let lo = glyph.at;
+        let hi = glyph.at + glyph.ch.len_utf8();
+        assert_eq!(selected_text(words, lo, hi), "b");
+        assert_eq!(selected_text(words, 0, words.len()), "A b c");
+    }
+
+    #[test]
+    fn a_soft_wrap_keeps_the_space_between_the_lines() {
+        let loaded = Loaded::new();
+        let faces = loaded.faces();
+        let words = "Hello world this wraps";
+        let marks = mark_paragraphs(words);
+        let page = laid(words, 0, &faces, &marks, 160, 400);
+        assert!(page.lines.len() >= 2, "the line did not wrap");
+        let first = &page.lines[0];
+        let second = &page.lines[1];
+        let end_first = {
+            let glyph = first.glyphs.last().unwrap();
+            glyph.at + glyph.ch.len_utf8()
+        };
+        let start_second = second.glyphs[0].at;
+        assert!(end_first < start_second);
+        assert_eq!(&words[end_first..start_second], " ");
+        let copied = selected_text(words, first.glyphs[0].at, start_second);
+        assert!(copied.contains(' ') && !copied.contains('\n'), "{copied}");
+        let runs = selection_runs(&page, 0, words.len());
+        assert!(runs.len() >= 2);
+    }
+
+    #[test]
+    fn a_word_and_a_paragraph_grow_from_the_caret() {
+        let words = "alpha beta\n\ngamma delta";
+        let (start, end) = word_bounds(words, words.find('b').unwrap());
+        assert_eq!(&words[start..end], "beta");
+        let after = end;
+        assert_eq!(word_bounds(words, after), (start, end));
+        let range = selection_range(
+            words,
+            words.find('a').unwrap(),
+            words.find('b').unwrap(),
+            SelectBy::Word,
+        );
+        assert_eq!(range.map(|(lo, hi)| &words[lo..hi]), Some("alpha beta"));
+        let paragraph = selection_range(
+            words,
+            words.find('g').unwrap(),
+            words.find('g').unwrap(),
+            SelectBy::Paragraph,
+        );
+        assert_eq!(
+            paragraph.map(|(lo, hi)| &words[lo..hi]),
+            Some("gamma delta")
+        );
+        assert_eq!(selection_range(words, 3, 3, SelectBy::Letter), None);
+    }
+
+    #[test]
+    fn selection_color_replaces_paper_and_leaves_ink() {
+        assert_eq!(under_selection(PAPER), 0x00B9_D2_F5);
+        assert_eq!(under_selection(0), 0);
+    }
+
+    #[test]
+    fn the_selection_tints_the_paper_behind_the_letters() {
+        let loaded = Loaded::new();
+        let faces = loaded.faces();
+        let words = "Hello";
+        let marks = mark_paragraphs(words);
+        let mut page = laid(words, 0, &faces, &marks, 400, 120);
+        let mut rasters = HashMap::new();
+        page.picture = stamp(&page, &faces, &mut rasters);
+        let mut buffer = vec![0u32; 400 * 120];
+        blit_sheet(&mut buffer, 400, 120, &page, 0.0, 0.0, Some((0, words.len())));
+        let run = &selection_runs(&page, 0, words.len())[0];
+        let left = run.x.round().max(0.0) as u32;
+        let top = run.y.round().max(0.0) as u32;
+        let right = (run.x + run.w).round().min(400.0) as u32;
+        let bottom = (run.y + run.h).round().min(120.0) as u32;
+        let mut paper = false;
+        let mut ink = false;
+        for y in top..bottom {
+            for x in left..right {
+                let pixel = buffer[(y * 400 + x) as usize];
+                paper |= pixel == 0x00B9_D2_F5;
+                ink |= pixel == 0;
+            }
+        }
+        assert!(paper, "the paper behind the word did not take the selection");
+        assert!(ink, "the letters were painted over");
     }
 
     #[test]
