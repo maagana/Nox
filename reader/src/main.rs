@@ -1376,17 +1376,13 @@ impl App {
             self.open_if_cover_hit();
             return;
         }
-        let Some(window) = self.window.clone() else {
-            return;
-        };
-        let size = window.inner_size();
-        self.ensure_spread(size.width, size.height, window.scale_factor());
+        self.fit();
         let Some(at) = self.caret_at_cursor() else {
             self.anchor = None;
             self.focus = None;
             self.selecting = false;
             self.last_click = None;
-            window.request_redraw();
+            self.ask_frame();
             return;
         };
         let n = self.note_click();
@@ -1398,7 +1394,7 @@ impl App {
         self.anchor = Some(at);
         self.focus = Some(at);
         self.selecting = true;
-        window.request_redraw();
+        self.ask_frame();
     }
 
     fn release_left(&mut self) {
@@ -1533,31 +1529,34 @@ impl App {
         selection_range(&self.words, anchor, focus, self.select_by)
     }
 
+    /// The window is the page, so every point in it belongs to some letter. While a
+    /// page slides, that is a letter on whichever page is nearer.
     fn caret_at_cursor(&self) -> Option<usize> {
-        let window = self.window.as_ref()?;
-        let size = window.inner_size();
-        let (page_x, page_y, _, _) = sheet_box(size.width, size.height, window.scale_factor());
-        let step = turn_step(size.width, page_x);
-        let (here, ahead, behind) = neighbor_x(page_x, step, self.shift);
         let spread = self.spread.as_ref()?;
-        let (cx, cy) = self.cursor;
-        if let Some(at) = page_hit(&spread.current, here, page_y, cx, cy) {
-            return Some(at);
-        }
-        if self.shift > 0.0 {
-            if let Some(next) = &spread.next {
-                return page_hit(next, ahead, page_y, cx, cy);
-            }
+        let scale = f64::from_bits(spread.scale_bits);
+        let (page_x, page_y, _, _) = sheet_box(spread.width, spread.height, scale);
+        let step = turn_step(spread.width, page_x);
+        let (here, ahead, behind) = neighbor_x(page_x, step, self.shift);
+        let beside = if self.shift > 0.0 {
+            spread.next.as_ref().map(|page| (page, ahead))
         } else if self.shift < 0.0 {
-            if let Some(prev) = &spread.prev {
-                return page_hit(prev, behind, page_y, cx, cy);
-            }
-        }
-        None
+            spread.prev.as_ref().map(|page| (page, behind))
+        } else {
+            None
+        };
+        let (cx, cy) = self.cursor;
+        let away = |(page, x): (&Page, f64)| (x - cx).max(cx - x - page.width as f64).max(0.0);
+        let (page, x) = match beside {
+            Some(other) if away(other) < away((&spread.current, here)) => other,
+            _ => (&spread.current, here),
+        };
+        let local_x = (cx - x.round()) as f32;
+        let local_y = (cy - page_y.round()) as f32;
+        Some(caret_on_page(page, local_x, local_y))
     }
 
     fn aim(&mut self) {
-        let over = self.reading && self.caret_at_cursor().is_some();
+        let over = self.reading;
         if over == self.beam {
             return;
         }
@@ -2481,6 +2480,17 @@ fn caret_on_page(page: &Page, x: f32, y: f32) -> usize {
     if page.lines.is_empty() {
         return page.start;
     }
+    // Well above the text is its start, and well below is its end. Half a line of
+    // slack keeps a drag along the first or last line from jumping.
+    let first = &page.lines[0];
+    if y < page.margin_y - first.line_h * 0.5 {
+        return caret_on_line(first, f32::MIN);
+    }
+    let last = &page.lines[page.lines.len() - 1];
+    let foot = page.margin_y + page.lines.iter().map(|line| line.line_h).sum::<f32>();
+    if y > foot + last.line_h * 0.5 {
+        return caret_on_line(last, f32::MAX);
+    }
     let mut top = page.margin_y;
     for (index, line) in page.lines.iter().enumerate() {
         let bottom = top + line.line_h;
@@ -2503,15 +2513,6 @@ fn caret_on_line(line: &Line, local_x: f32) -> usize {
         Some(glyph) => glyph.at + glyph.ch.len_utf8(),
         None => line.at,
     }
-}
-
-fn page_hit(page: &Page, origin_x: f64, origin_y: f64, cx: f64, cy: f64) -> Option<usize> {
-    let x0 = origin_x.round();
-    let y0 = origin_y.round();
-    if cx < x0 || cy < y0 || cx >= x0 + page.width as f64 || cy >= y0 + page.height as f64 {
-        return None;
-    }
-    Some(caret_on_page(page, (cx - x0) as f32, (cy - y0) as f32))
 }
 
 struct Run {
@@ -3565,5 +3566,50 @@ Into the woods young Actaeon unleashed\n\n";
             assert_eq!(Theme::read(&file), app.theme);
         }
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_whole_window_selects_like_the_page() {
+        let mut app = app_with(small_book());
+        app.open_book();
+        app.ensure_spread(1400, 700, 1.0);
+        app.commit_forward();
+        let (page_x, page_y, page_w, _) = sheet_box(1400, 700, 1.0);
+        let page = &app.spread.as_ref().unwrap().current;
+        let end = |line: &Line| {
+            let glyph = line.glyphs.last().unwrap();
+            glyph.at + glyph.ch.len_utf8()
+        };
+        let row = page.lines.iter().position(|line| line.glyphs.len() > 10).unwrap();
+        let above: f32 = page.lines[..row].iter().map(|line| line.line_h).sum();
+        let line = &page.lines[row];
+        let y = page_y + (page.margin_y + above + line.line_h * 0.5) as f64;
+        let (line_start, line_end) = (line.glyphs[0].at, end(line));
+        let written = |line: &&Line| !line.glyphs.is_empty();
+        let first = page.lines.first().filter(written).map(|line| line.glyphs[0].at);
+        let last = page.lines.last().filter(written).map(end);
+        assert!(page_x > 100.0, "this window has no margin to test");
+
+        // From one edge of the window to the other is exactly that line.
+        app.cursor = (1.0, y);
+        app.press_left();
+        assert_eq!(app.selection(), None, "a plain click selected something");
+        app.cursor = (1399.0, y);
+        app.drag_selection();
+        assert_eq!(app.selection(), Some((line_start, line_end)));
+        app.release_left();
+
+        // The corners reach the ends of the page.
+        app.cursor = (page_x + page_w as f64 + 50.0, 0.0);
+        let top = app.caret_at_cursor().unwrap();
+        app.cursor = (1.0, 699.0);
+        let bottom = app.caret_at_cursor().unwrap();
+        assert_eq!(top, first.unwrap_or(app.place));
+        assert!(bottom >= line_end && last.is_none_or(|last| bottom == last));
+
+        // A click in empty space clears what was selected.
+        app.last_click = None;
+        app.press_left();
+        assert_eq!(app.selection(), None);
     }
 }
