@@ -13,9 +13,11 @@ use fontdue::{Font, FontSettings};
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
-use winit::keyboard::{Key, NamedKey};
+use winit::event::{
+    ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowId};
 
@@ -38,7 +40,8 @@ const PAPER: u32 = 0x00FF_FFFF;
 const INK_R: u32 = 0;
 const INK_G: u32 = 0;
 const INK_B: u32 = 0;
-const TURN: Duration = Duration::from_millis(180);
+/// One sheet hands off to the next. Long enough for the settle to be visible.
+const TURN: Duration = Duration::from_millis(340);
 
 struct Cover {
     width: u32,
@@ -129,12 +132,17 @@ struct Spread {
     current: Page,
     next: Option<Page>,
     prev: Option<Page>,
+    /// The sheet past `next` or `prev`. Built while the page sits still, so a
+    /// turn only copies pictures and the landing does no layout.
+    staged_next: Option<Page>,
+    staged_prev: Option<Page>,
 }
 
 struct Glide {
     from: f64,
     to: f64,
     started: Instant,
+    duration: Duration,
 }
 
 struct App {
@@ -155,7 +163,9 @@ struct App {
     shift: f64,
     spread: Option<Spread>,
     glide: Option<Glide>,
-    pending: i32,
+    /// Pages owed past the committed sheet. A press adds one. The glide eases
+    /// toward as many of those as already have pictures.
+    goal: i32,
     dragging: bool,
     quiet: Option<Instant>,
     rasters: HashMap<(bool, bool, u32, char), Raster>,
@@ -186,7 +196,8 @@ impl ApplicationHandler for App {
 
         let window = Rc::new(window);
         let context = Context::new(window.clone()).expect("the window has no drawing surface");
-        let surface = Surface::new(&context, window.clone()).expect("the window cannot be drawn on");
+        let surface =
+            Surface::new(&context, window.clone()).expect("the window cannot be drawn on");
 
         window.request_redraw();
         self.window = Some(window);
@@ -217,7 +228,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.advance(event_loop);
+        self.pump(event_loop);
     }
 }
 
@@ -231,13 +242,16 @@ impl App {
         };
         let (x, y, w, h) = cover_slot(window.scale_factor(), &self.cover);
         let (cx, cy) = self.cursor;
-        let on_cover = cx >= x as f64 && cx < (x + w) as f64 && cy >= y as f64 && cy < (y + h) as f64;
+        let on_cover =
+            cx >= x as f64 && cx < (x + w) as f64 && cy >= y as f64 && cy < (y + h) as f64;
         if !on_cover {
             return;
         }
         self.reading = true;
         self.place = 0;
         self.shift = 0.0;
+        self.goal = 0;
+        self.glide = None;
         self.spread = None;
         window.request_redraw();
     }
@@ -258,7 +272,7 @@ impl App {
         if width <= 0.0 {
             return;
         }
-        self.nudge(dir, width);
+        self.nudge(dir);
     }
 
     fn turn_page(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
@@ -276,19 +290,19 @@ impl App {
             MouseScrollDelta::LineDelta(x, y) => {
                 let toward_next = if x.abs() >= y.abs() { -x } else { -y };
                 if toward_next > 0.0 {
-                    self.nudge(1, width);
+                    self.nudge(1);
                 } else if toward_next < 0.0 {
-                    self.nudge(-1, width);
+                    self.nudge(-1);
                 }
             }
             MouseScrollDelta::PixelDelta(pos) => {
                 if phase == TouchPhase::Started {
                     self.glide = None;
-                    self.pending = 0;
+                    self.goal = 0;
                 }
                 // A positive wheel delta moves the text down or right, back toward earlier pages.
                 self.shift -= pos.x + pos.y;
-                self.clamp_shift(width);
+                self.clamp_shift();
                 self.dragging = true;
                 self.quiet = Some(Instant::now());
                 window.request_redraw();
@@ -296,180 +310,337 @@ impl App {
         }
     }
 
-    fn nudge(&mut self, dir: i32, width: f64) {
-        if self.glide.is_some() {
-            self.pending = dir.signum();
+    fn nudge(&mut self, dir: i32) {
+        if dir == 0 {
             return;
         }
-        let target = if dir > 0 { width } else { -width };
-        self.glide_to(target, width);
-    }
-
-    fn glide_to(&mut self, target: f64, width: f64) {
-        self.ensure_spread(width.round() as u32, self.window_height(), self.window_scale());
-        if target > 0.0 && self.spread.as_ref().is_none_or(|spread| spread.next.is_none()) {
+        let Some(window) = self.window.clone() else {
             return;
-        }
-        if target < 0.0 && self.place == 0 {
-            return;
-        }
-        if target < 0.0 {
+        };
+        let size = window.inner_size();
+        self.ensure_spread(size.width, size.height, window.scale_factor());
+        if dir < 0 {
             self.ensure_prev();
         }
-        self.dragging = false;
-        self.quiet = None;
+        let next_goal = self.goal + dir;
+        if next_goal > 0 && self.goal >= 0 && self.furthest_forward() == Some(0) {
+            return;
+        }
+        if next_goal < 0 && self.goal <= 0 && self.place == 0 {
+            return;
+        }
+        self.goal = next_goal;
+        self.clamp_goal_to_book();
+        self.retarget();
+    }
+
+    /// Point the glide at the pages owed. A press that arrives mid-slide moves
+    /// the destination. It does not wait for this slide to rest and start another.
+    fn retarget(&mut self) {
+        if self.dragging {
+            return;
+        }
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let size = window.inner_size();
+        self.ensure_spread(size.width, size.height, window.scale_factor());
+        if self.goal < 0 {
+            self.ensure_prev();
+        }
+        self.clamp_goal_to_book();
+        let target = self.pixel_goal();
+        if self
+            .glide
+            .as_ref()
+            .is_some_and(|glide| (glide.to - target).abs() < 0.5)
+        {
+            return;
+        }
+        if self.glide.is_none() && (self.shift - target).abs() < 0.5 {
+            return;
+        }
+        let velocity = self
+            .glide
+            .as_ref()
+            .map(|glide| {
+                let dur = glide.duration.as_secs_f64();
+                let t = if dur <= 1e-6 {
+                    1.0
+                } else {
+                    glide.started.elapsed().as_secs_f64() / dur
+                };
+                glide_velocity(glide.from, glide.to, t, glide.duration)
+            })
+            .unwrap_or(0.0);
+        let step = self.sheet_step().max(1.0);
         self.glide = Some(Glide {
             from: self.shift,
             to: target,
             started: Instant::now(),
+            duration: glide_duration(target - self.shift, velocity, step),
         });
-        if let Some(window) = &self.window {
-            window.request_redraw();
-        }
+        window.request_redraw();
     }
 
-    fn advance(&mut self, event_loop: &ActiveEventLoop) {
+    /// The display asks for the next frame. A timer at 16ms drifts off the refresh.
+    fn pump(&mut self, event_loop: &ActiveEventLoop) {
         let Some(window) = self.window.clone() else {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         };
-        let width = window.inner_size().width as f64;
-        if self.dragging {
-            if self.quiet.is_some_and(|quiet| quiet.elapsed() >= Duration::from_millis(90)) {
-                let commit = width * 0.18;
-                self.dragging = false;
-                self.quiet = None;
-                if self.shift > commit {
-                    self.glide_to(width, width);
-                } else if self.shift < -commit {
-                    self.glide_to(-width, width);
-                } else {
-                    self.glide_to(0.0, width);
-                }
-            }
-        }
-        if let Some(glide) = &self.glide {
-            let t = glide.started.elapsed().as_secs_f64() / TURN.as_secs_f64();
-            if t >= 1.0 {
-                self.shift = glide.to;
-                self.glide = None;
-                self.finish_glide(width);
+        if self.dragging
+            && self
+                .quiet
+                .is_some_and(|quiet| quiet.elapsed() >= Duration::from_millis(90))
+        {
+            let step = self.sheet_step();
+            let commit = step * 0.18;
+            self.dragging = false;
+            self.quiet = None;
+            if self.shift > commit {
+                self.goal = 1;
+            } else if self.shift < -commit {
+                self.goal = -1;
             } else {
-                let t = t * t * (3.0 - 2.0 * t);
-                self.shift = glide.from + (glide.to - glide.from) * t;
-                window.request_redraw();
-                event_loop.set_control_flow(ControlFlow::wait_duration(Duration::from_millis(16)));
+                self.goal = 0;
+            }
+            self.retarget();
+        }
+        if self.dragging {
+            if let Some(quiet) = self.quiet {
+                event_loop
+                    .set_control_flow(ControlFlow::WaitUntil(quiet + Duration::from_millis(90)));
                 return;
             }
         }
-        if self.pending != 0 && self.glide.is_none() {
-            let dir = self.pending;
-            self.pending = 0;
-            self.nudge(dir, width);
-        }
-        if self.glide.is_some() || self.dragging {
+        if self.glide.is_some() {
             window.request_redraw();
-            event_loop.set_control_flow(ControlFlow::wait_duration(Duration::from_millis(16)));
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
+    fn step_glide(&mut self) {
+        let Some(glide) = &self.glide else {
+            return;
+        };
+        let from = glide.from;
+        let to = glide.to;
+        let dur = glide.duration.as_secs_f64();
+        let t = if dur <= 1e-6 {
+            1.0
         } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            glide.started.elapsed().as_secs_f64() / dur
+        };
+        if t >= 1.0 {
+            self.shift = to;
+            self.glide = None;
+        } else {
+            let eased = ease_out(t);
+            self.shift = from + (to - from) * eased;
         }
     }
 
-    fn finish_glide(&mut self, width: f64) {
-        if self.shift >= width - 1.0 {
-            self.commit_forward();
-        } else if self.shift <= -width + 1.0 {
-            self.commit_back();
-        } else {
+    /// A sheet that has reached the center is committed, and the glide keeps going
+    /// in the new coordinate. The eye stays on one continuous slide.
+    fn cross_pages(&mut self) {
+        let step = self.sheet_step();
+        if step < 1.0 {
+            return;
+        }
+        while self.shift >= step - 1.0 {
+            if !self.cross_forward(step) {
+                break;
+            }
+        }
+        while self.shift <= -step + 1.0 {
+            if !self.cross_back(step) {
+                break;
+            }
+        }
+        if self.glide.is_none() && self.goal == 0 && self.shift.abs() < 1.0 {
             self.shift = 0.0;
         }
-        if let Some(window) = &self.window {
+    }
+
+    fn cross_forward(&mut self, step: f64) -> bool {
+        let more_after = self.goal > 1;
+        let staged = self
+            .spread
+            .as_ref()
+            .is_some_and(|spread| spread.staged_next.is_some());
+        let has_next = self
+            .spread
+            .as_ref()
+            .is_some_and(|spread| spread.next.is_some());
+        if !has_next {
+            self.goal = self.goal.min(0);
+            self.shift = self.shift.min(0.0);
+            self.glide = None;
+            return false;
+        }
+        if more_after && !staged {
+            self.shift = step - 1.0;
+            self.glide = None;
+            return false;
+        }
+        let remainder = self.shift - step;
+        if !self.commit_forward() {
+            self.goal = self.goal.min(0);
+            self.glide = None;
+            return false;
+        }
+        self.shift = remainder;
+        self.goal -= 1;
+        if let Some(glide) = &mut self.glide {
+            glide.from -= step;
+            glide.to -= step;
+        }
+        true
+    }
+
+    fn cross_back(&mut self, step: f64) -> bool {
+        let more_after = self.goal < -1;
+        let staged = self
+            .spread
+            .as_ref()
+            .is_some_and(|spread| spread.staged_prev.is_some());
+        let has_prev = self.place > 0
+            && self
+                .spread
+                .as_ref()
+                .is_some_and(|spread| spread.prev.is_some());
+        if !has_prev {
+            self.goal = self.goal.max(0);
+            self.shift = self.shift.max(0.0);
+            self.glide = None;
+            return false;
+        }
+        if more_after && !staged {
+            self.shift = -step + 1.0;
+            self.glide = None;
+            return false;
+        }
+        let remainder = self.shift + step;
+        if !self.commit_back() {
+            self.goal = self.goal.max(0);
+            self.glide = None;
+            return false;
+        }
+        self.shift = remainder;
+        self.goal += 1;
+        if let Some(glide) = &mut self.glide {
+            glide.from += step;
+            glide.to += step;
+        }
+        true
+    }
+
+    /// Runs after the frame is on screen. A press that outruns the pictures
+    /// waits here, one new sheet a frame, then the same glide continues.
+    fn after_frame(&mut self, window: &Window) {
+        self.clamp_goal_to_book();
+        if self.runway_short() {
+            self.prepare_far_page();
+            self.retarget();
+        } else if self.glide.is_none() && !self.dragging {
+            self.prepare_far_page();
+        }
+        if self.glide.is_some() {
             window.request_redraw();
         }
     }
 
-    fn commit_forward(&mut self) {
-        let Some(spread) = &mut self.spread else {
-            self.shift = 0.0;
-            return;
+    fn commit_forward(&mut self) -> bool {
+        let fallback = {
+            let Some(spread) = &mut self.spread else {
+                return false;
+            };
+            let Some(arrived) = spread.next.take() else {
+                return false;
+            };
+            let left = std::mem::replace(&mut spread.current, arrived);
+            spread.prev = Some(left);
+            spread.staged_prev = None;
+            let staged = spread.staged_next.take();
+            self.place = spread.current.start;
+            if let Some(page) = staged {
+                spread.next = Some(page);
+                return true;
+            }
+            let end = spread.current.end;
+            if end >= self.words.len() {
+                spread.next = None;
+                return true;
+            }
+            (end, spread.width, spread.height, spread.scale_bits)
         };
-        let Some(arrived) = spread.next.take() else {
-            self.shift = 0.0;
-            return;
-        };
-        let left = std::mem::replace(&mut spread.current, arrived);
-        spread.prev = Some(left);
-        self.place = spread.current.start;
-        self.shift = 0.0;
-        let end = spread.current.end;
-        let width = spread.width;
-        let height = spread.height;
-        let scale = f64::from_bits(spread.scale_bits);
-        let mut next = if end < self.words.len() {
-            Some(layout_sheet(
-                &self.words,
-                end,
-                &self.roman,
-                &self.italic,
-                &self.bold,
-                &self.bold_italic,
-                &self.marks,
-                width,
-                height,
-                scale,
-            ))
-        } else {
-            None
-        };
-        if let Some(page) = &mut next {
-            stamp_page(
-                page,
-                &self.roman,
-                &self.italic,
-                &self.bold,
-                &self.bold_italic,
-                &mut self.rasters,
-            );
-        }
+        let (end, width, height, bits) = fallback;
+        let mut next = layout_sheet(
+            &self.words,
+            end,
+            &self.roman,
+            &self.italic,
+            &self.bold,
+            &self.bold_italic,
+            &self.marks,
+            width,
+            height,
+            f64::from_bits(bits),
+        );
+        stamp_page(
+            &mut next,
+            &self.roman,
+            &self.italic,
+            &self.bold,
+            &self.bold_italic,
+            &mut self.rasters,
+        );
         if let Some(spread) = &mut self.spread {
-            spread.next = next;
+            spread.next = Some(next);
         }
+        true
     }
 
-    fn commit_back(&mut self) {
-        let Some(spread) = &mut self.spread else {
-            self.shift = 0.0;
-            return;
+    fn commit_back(&mut self) -> bool {
+        let fallback = {
+            let Some(spread) = &mut self.spread else {
+                return false;
+            };
+            let Some(prev) = spread.prev.take() else {
+                return false;
+            };
+            let left = std::mem::replace(&mut spread.current, prev);
+            spread.next = Some(left);
+            spread.staged_next = None;
+            let staged = spread.staged_prev.take();
+            self.place = spread.current.start;
+            if let Some(page) = staged {
+                spread.prev = Some(page);
+                return true;
+            }
+            let start = self.place;
+            if start == 0 {
+                spread.prev = None;
+                return true;
+            }
+            (start, spread.width, spread.height, spread.scale_bits)
         };
-        let Some(prev) = spread.prev.take() else {
-            self.shift = 0.0;
-            return;
-        };
-        let left = std::mem::replace(&mut spread.current, prev);
-        spread.next = Some(left);
-        self.place = spread.current.start;
-        self.shift = 0.0;
-        let start = self.place;
-        let width = spread.width;
-        let height = spread.height;
-        let scale = f64::from_bits(spread.scale_bits);
+        let (start, width, height, bits) = fallback;
+        let scale = f64::from_bits(bits);
         let (_, _, page_w, page_h) = sheet_box(width, height, scale);
-        let mut prev = if start > 0 {
-            page_before(
-                &self.words,
-                start,
-                &self.roman,
-                &self.italic,
-                &self.bold,
-                &self.bold_italic,
-                &self.marks,
-                page_w,
-                page_h,
-                scale,
-            )
-        } else {
-            None
-        };
+        let mut prev = page_before(
+            &self.words,
+            start,
+            &self.roman,
+            &self.italic,
+            &self.bold,
+            &self.bold_italic,
+            &self.marks,
+            page_w,
+            page_h,
+            scale,
+        );
         if let Some(page) = &mut prev {
             stamp_page(
                 page,
@@ -483,6 +654,7 @@ impl App {
         if let Some(spread) = &mut self.spread {
             spread.prev = prev;
         }
+        true
     }
 
     fn redraw(&mut self) {
@@ -499,52 +671,53 @@ impl App {
         };
         if self.reading {
             self.ensure_spread(width.get(), height.get(), scale);
-            self.clamp_shift(width.get() as f64);
+            self.step_glide();
+            if !self.dragging {
+                self.cross_pages();
+            }
+            self.clamp_shift();
         }
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
-        surface.resize(width, height).expect("the window refused a size");
+        surface
+            .resize(width, height)
+            .expect("the window refused a size");
         let mut buffer = surface.buffer_mut().expect("the window refused a frame");
         if self.reading {
             buffer.fill(0);
             let shift = self.shift;
-            let window_w = width.get() as f64;
             let (page_x, page_y, _, _) = sheet_box(width.get(), height.get(), scale);
+            let step = turn_step(width.get(), page_x);
+            let (here, ahead, behind) = neighbor_x(page_x, step, shift);
             let spread = self.spread.as_ref().expect("the book has no page");
-            blit_picture(
+            blit_sheet(
                 &mut buffer,
                 width.get(),
                 height.get(),
-                &spread.current.picture,
-                spread.current.width,
-                spread.current.height,
-                page_x - shift,
+                &spread.current,
+                here,
                 page_y,
             );
             if shift > 0.0 {
                 if let Some(next) = &spread.next {
-                    blit_picture(
+                    blit_sheet(
                         &mut buffer,
                         width.get(),
                         height.get(),
-                        &next.picture,
-                        next.width,
-                        next.height,
-                        page_x + window_w - shift,
+                        next,
+                        ahead,
                         page_y,
                     );
                 }
             } else if shift < 0.0 {
                 if let Some(prev) = &spread.prev {
-                    blit_picture(
+                    blit_sheet(
                         &mut buffer,
                         width.get(),
                         height.get(),
-                        &prev.picture,
-                        prev.width,
-                        prev.height,
-                        page_x - window_w - shift,
+                        prev,
+                        behind,
                         page_y,
                     );
                 }
@@ -553,6 +726,9 @@ impl App {
             paint_shelf(&mut buffer, width.get(), height.get(), scale, &self.cover);
         }
         buffer.present().expect("the window refused the frame");
+        if self.reading {
+            self.after_frame(&window);
+        }
     }
 
     fn ensure_spread(&mut self, width: u32, height: u32, scale: f64) {
@@ -564,12 +740,16 @@ impl App {
         if same {
             return;
         }
-        if self.spread.as_ref().is_some_and(|spread| spread.scale_bits != bits) {
+        if self
+            .spread
+            .as_ref()
+            .is_some_and(|spread| spread.scale_bits != bits)
+        {
             self.rasters.clear();
         }
         self.shift = 0.0;
         self.glide = None;
-        self.pending = 0;
+        self.goal = 0;
         self.dragging = false;
         let mut current = layout_sheet(
             &self.words,
@@ -616,12 +796,33 @@ impl App {
         } else {
             None
         };
-        stamp_page(&mut current, &self.roman, &self.italic, &self.bold, &self.bold_italic, &mut self.rasters);
+        stamp_page(
+            &mut current,
+            &self.roman,
+            &self.italic,
+            &self.bold,
+            &self.bold_italic,
+            &mut self.rasters,
+        );
         if let Some(page) = &mut next {
-            stamp_page(page, &self.roman, &self.italic, &self.bold, &self.bold_italic, &mut self.rasters);
+            stamp_page(
+                page,
+                &self.roman,
+                &self.italic,
+                &self.bold,
+                &self.bold_italic,
+                &mut self.rasters,
+            );
         }
         if let Some(page) = &mut prev {
-            stamp_page(page, &self.roman, &self.italic, &self.bold, &self.bold_italic, &mut self.rasters);
+            stamp_page(
+                page,
+                &self.roman,
+                &self.italic,
+                &self.bold,
+                &self.bold_italic,
+                &mut self.rasters,
+            );
         }
         self.place = current.start;
         self.spread = Some(Spread {
@@ -631,11 +832,216 @@ impl App {
             current,
             next,
             prev,
+            staged_next: None,
+            staged_prev: None,
         });
     }
 
+    fn sheet_step(&self) -> f64 {
+        let Some(window) = &self.window else {
+            return 1.0;
+        };
+        let size = window.inner_size();
+        let (page_x, _, _, _) = sheet_box(size.width, size.height, window.scale_factor());
+        turn_step(size.width, page_x)
+    }
+
+    fn pixel_goal(&self) -> f64 {
+        let step = self.sheet_step();
+        let pages = if self.goal >= 0 {
+            self.goal.min(self.reachable_forward())
+        } else {
+            -((-self.goal).min(self.reachable_back()))
+        };
+        pages as f64 * step
+    }
+
+    fn reachable_forward(&self) -> i32 {
+        let Some(spread) = &self.spread else {
+            return 0;
+        };
+        match (&spread.next, &spread.staged_next) {
+            (None, _) => 0,
+            (Some(_), None) => 1,
+            (Some(_), Some(_)) => 2,
+        }
+    }
+
+    fn reachable_back(&self) -> i32 {
+        if self.place == 0 {
+            return 0;
+        }
+        let Some(spread) = &self.spread else {
+            return 0;
+        };
+        match (&spread.prev, &spread.staged_prev) {
+            (None, _) => 0,
+            (Some(_), None) => 1,
+            (Some(_), Some(_)) => 2,
+        }
+    }
+
+    /// `Some` when the book itself ends within the pages we already hold.
+    fn furthest_forward(&self) -> Option<i32> {
+        let spread = self.spread.as_ref()?;
+        match &spread.next {
+            None => Some(0),
+            Some(next) if next.end >= self.words.len() => Some(1),
+            Some(_) => None,
+        }
+    }
+
+    fn furthest_back(&self) -> Option<i32> {
+        if self.place == 0 {
+            return Some(0);
+        }
+        let spread = self.spread.as_ref()?;
+        match &spread.prev {
+            None => None,
+            Some(prev) if prev.start == 0 => Some(-1),
+            Some(_) => None,
+        }
+    }
+
+    fn clamp_goal_to_book(&mut self) {
+        if let Some(limit) = self.furthest_forward() {
+            if self.goal > limit {
+                self.goal = limit;
+            }
+        }
+        if let Some(limit) = self.furthest_back() {
+            if self.goal < limit {
+                self.goal = limit;
+            }
+        }
+    }
+
+    fn runway_short(&self) -> bool {
+        if self.dragging {
+            return false;
+        }
+        self.goal > self.reachable_forward() || self.goal < -self.reachable_back()
+    }
+
+    /// One sheet past the neighbor. During a burst this runs after the frame is
+    /// up, so the slide itself still only copies pictures.
+    fn prepare_far_page(&mut self) {
+        if self.dragging {
+            return;
+        }
+        let forward = if self.goal != 0 {
+            self.goal > 0
+        } else {
+            self.shift >= 0.0
+        };
+        if forward {
+            self.stage_after_next();
+        } else {
+            self.stage_before_prev();
+        }
+    }
+
+    fn stage_after_next(&mut self) {
+        let Some(end) = self.spread.as_ref().and_then(|spread| {
+            if spread.staged_next.is_some() {
+                return None;
+            }
+            let next = spread.next.as_ref()?;
+            (next.end < self.words.len()).then_some(next.end)
+        }) else {
+            return;
+        };
+        let Some(page) = self.layout_at(end) else {
+            return;
+        };
+        if let Some(spread) = &mut self.spread {
+            spread.staged_next = Some(page);
+        }
+    }
+
+    fn stage_before_prev(&mut self) {
+        let Some(start) = self.spread.as_ref().and_then(|spread| {
+            if spread.staged_prev.is_some() {
+                return None;
+            }
+            let prev = spread.prev.as_ref()?;
+            (prev.start > 0).then_some(prev.start)
+        }) else {
+            return;
+        };
+        let (width, height, scale) = {
+            let Some(spread) = &self.spread else {
+                return;
+            };
+            (
+                spread.width,
+                spread.height,
+                f64::from_bits(spread.scale_bits),
+            )
+        };
+        let (_, _, page_w, page_h) = sheet_box(width, height, scale);
+        let Some(mut prev) = page_before(
+            &self.words,
+            start,
+            &self.roman,
+            &self.italic,
+            &self.bold,
+            &self.bold_italic,
+            &self.marks,
+            page_w,
+            page_h,
+            scale,
+        ) else {
+            return;
+        };
+        stamp_page(
+            &mut prev,
+            &self.roman,
+            &self.italic,
+            &self.bold,
+            &self.bold_italic,
+            &mut self.rasters,
+        );
+        if let Some(spread) = &mut self.spread {
+            spread.staged_prev = Some(prev);
+        }
+    }
+
+    fn layout_at(&mut self, start: usize) -> Option<Page> {
+        let spread = self.spread.as_ref()?;
+        let width = spread.width;
+        let height = spread.height;
+        let scale = f64::from_bits(spread.scale_bits);
+        let mut page = layout_sheet(
+            &self.words,
+            start,
+            &self.roman,
+            &self.italic,
+            &self.bold,
+            &self.bold_italic,
+            &self.marks,
+            width,
+            height,
+            scale,
+        );
+        stamp_page(
+            &mut page,
+            &self.roman,
+            &self.italic,
+            &self.bold,
+            &self.bold_italic,
+            &mut self.rasters,
+        );
+        Some(page)
+    }
+
     fn ensure_prev(&mut self) {
-        if self.place == 0 || self.spread.as_ref().is_some_and(|spread| spread.prev.is_some()) {
+        if self.place == 0
+            || self
+                .spread
+                .as_ref()
+                .is_some_and(|spread| spread.prev.is_some())
+        {
             return;
         }
         let Some(spread) = &self.spread else {
@@ -658,20 +1064,32 @@ impl App {
             scale,
         );
         if let Some(page) = &mut prev {
-            stamp_page(page, &self.roman, &self.italic, &self.bold, &self.bold_italic, &mut self.rasters);
+            stamp_page(
+                page,
+                &self.roman,
+                &self.italic,
+                &self.bold,
+                &self.bold_italic,
+                &mut self.rasters,
+            );
         }
         if let Some(spread) = &mut self.spread {
             spread.prev = prev;
         }
     }
 
-    fn clamp_shift(&mut self, width: f64) {
+    fn clamp_shift(&mut self) {
         if self.shift < 0.0 {
             self.ensure_prev();
         }
-        let min = if self.place == 0 { 0.0 } else { -width };
-        let max = if self.spread.as_ref().is_some_and(|spread| spread.next.is_some()) {
-            width
+        let step = self.sheet_step();
+        let min = if self.place == 0 { 0.0 } else { -step };
+        let max = if self
+            .spread
+            .as_ref()
+            .is_some_and(|spread| spread.next.is_some())
+        {
+            step
         } else {
             0.0
         };
@@ -682,18 +1100,61 @@ impl App {
             self.shift = max;
         }
     }
-
-    fn window_height(&self) -> u32 {
-        self.window.as_ref().map(|window| window.inner_size().height).unwrap_or(600)
-    }
-
-    fn window_scale(&self) -> f64 {
-        self.window.as_ref().map(|window| window.scale_factor()).unwrap_or(1.0)
-    }
 }
 
 fn sane_scale(scale: f64) -> f64 {
-    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Cubic ease-out. The sheet leaves promptly and uses the rest of the turn to settle.
+fn ease_out(t: f64) -> f64 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+fn glide_velocity(from: f64, to: f64, t: f64, duration: Duration) -> f64 {
+    let dur = duration.as_secs_f64();
+    if dur <= 1e-6 {
+        return 0.0;
+    }
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    (to - from) * 3.0 * u * u / dur
+}
+
+/// How long the remaining distance should take. A sheet that is already moving
+/// keeps that speed when it would arrive sooner than one turn per step. A press
+/// that finds the sheet nearly stopped takes the one-step pace, so it does not crawl.
+fn glide_duration(remaining: f64, velocity: f64, step: f64) -> Duration {
+    let distance = remaining.abs();
+    let step = step.max(1.0);
+    if distance < 0.5 {
+        return Duration::from_millis(1);
+    }
+    let per_step = TURN.as_secs_f64() * (distance / step);
+    let same_way = velocity.signum() == remaining.signum() && velocity.abs() > 1.0;
+    let secs = if same_way {
+        let matched = 3.0 * distance / velocity.abs();
+        matched.min(per_step)
+    } else {
+        per_step
+    };
+    Duration::from_secs_f64(secs.clamp(0.05, 8.0))
+}
+
+/// How far a sheet travels to trade places with its neighbor.
+/// The neighbor rests just off the window's edge, so the black already beside
+/// the page is the gap, and the next page does not pop into that margin.
+fn turn_step(window_w: u32, page_x: f64) -> f64 {
+    (window_w as f64 - page_x).max(1.0)
+}
+
+/// Current sheet, the one ahead, and the one behind, for a shift toward the next page.
+fn neighbor_x(page_x: f64, step: f64, shift: f64) -> (f64, f64, f64) {
+    (page_x - shift, page_x + step - shift, page_x - step - shift)
 }
 
 /// The white page, centered in the black window. Wider windows keep the book shape
@@ -728,7 +1189,12 @@ fn layout_sheet(
     height: u32,
     scale: f64,
 ) -> Page {
-    let faces = Faces { roman, italic, bold, bold_italic };
+    let faces = Faces {
+        roman,
+        italic,
+        bold,
+        bold_italic,
+    };
     let (_, _, page_w, page_h) = sheet_box(width, height, scale);
     layout_page(words, start, &faces, marks, page_w, page_h, scale)
 }
@@ -751,7 +1217,11 @@ fn paint_shelf(buffer: &mut [u32], width: u32, height: u32, scale: f64, cover: &
     let dest_h = ((dest_w as u64 * cover.height as u64) / cover.width.max(1) as u64).max(1) as u32;
     let stride = dest_w + gap;
     let inner = width.saturating_sub(margin.saturating_mul(2));
-    let places = if inner < dest_w { 1 } else { 1 + (inner - dest_w) / stride };
+    let places = if inner < dest_w {
+        1
+    } else {
+        1 + (inner - dest_w) / stride
+    };
 
     let books = 1u32;
     for i in 0..books {
@@ -759,7 +1229,9 @@ fn paint_shelf(buffer: &mut [u32], width: u32, height: u32, scale: f64, cover: &
         let shelf = i / places;
         let origin_x = margin + col * stride;
         let origin_y = margin + shelf * (dest_h + gap);
-        blit_cover(buffer, width, height, cover, origin_x, origin_y, dest_w, dest_h);
+        blit_cover(
+            buffer, width, height, cover, origin_x, origin_y, dest_w, dest_h,
+        );
     }
 }
 
@@ -829,7 +1301,15 @@ fn frame_for(roman: &Font, width: u32, height: u32, scale: f64) -> Frame {
     }
 }
 
-fn layout_page(words: &str, start: usize, faces: &Faces, marks: &[Mark], width: u32, height: u32, scale: f64) -> Page {
+fn layout_page(
+    words: &str,
+    start: usize,
+    faces: &Faces,
+    marks: &[Mark],
+    width: u32,
+    height: u32,
+    scale: f64,
+) -> Page {
     let frame = frame_for(faces.roman, width, height, scale);
     let start = floor_char(words, start.min(words.len()));
     let (lines, end) = break_lines(words, start, &frame, faces, marks, frame.room, usize::MAX);
@@ -857,7 +1337,12 @@ fn page_before(
     height: u32,
     scale: f64,
 ) -> Option<Page> {
-    let faces = Faces { roman, italic, bold, bold_italic };
+    let faces = Faces {
+        roman,
+        italic,
+        bold,
+        bold_italic,
+    };
     if start == 0 {
         return None;
     }
@@ -889,7 +1374,15 @@ fn page_before(
             from_idx = index;
         }
         if from_idx > 0 || from == 0 {
-            return Some(layout_page(words, lines[from_idx].at, &faces, marks, width, height, scale));
+            return Some(layout_page(
+                words,
+                lines[from_idx].at,
+                &faces,
+                marks,
+                width,
+                height,
+                scale,
+            ));
         }
         window = window.saturating_mul(2).max(start);
     }
@@ -936,7 +1429,16 @@ fn break_lines(
         if ch == '\n' {
             let begin = line_at.unwrap_or(at);
             let role = role_at(&marks, begin);
-            if !emit(&mut lines, &mut line, begin, true, role, &looks, frame.measure, max_height) {
+            if !emit(
+                &mut lines,
+                &mut line,
+                begin,
+                true,
+                role,
+                &looks,
+                frame.measure,
+                max_height,
+            ) {
                 return (lines, begin);
             }
             line_w = 0.0;
@@ -948,15 +1450,29 @@ fn break_lines(
         let role = role_at(&marks, at);
         let look = &looks[role as usize];
         let px_bits = look.px.to_bits();
-        let w = *widths.entry((look.bold, italic_on, px_bits, ch)).or_insert_with(|| {
-            faces.pick(look.bold, italic_on).metrics(ch, look.px).advance_width
-        });
+        let w = *widths
+            .entry((look.bold, italic_on, px_bits, ch))
+            .or_insert_with(|| {
+                faces
+                    .pick(look.bold, italic_on)
+                    .metrics(ch, look.px)
+                    .advance_width
+            });
         if ch != ' ' && line_w + w > frame.measure && !line.is_empty() {
             let begin = line_at.unwrap_or(at);
             if let Some(space) = last_space {
                 let mut rest = line.split_off(space + 1);
                 line.pop();
-                if !emit(&mut lines, &mut line, begin, false, role, &looks, frame.measure, max_height) {
+                if !emit(
+                    &mut lines,
+                    &mut line,
+                    begin,
+                    false,
+                    role,
+                    &looks,
+                    frame.measure,
+                    max_height,
+                ) {
                     return (lines, begin);
                 }
                 while rest.first().is_some_and(|tok| tok.ch == ' ') {
@@ -966,7 +1482,16 @@ fn break_lines(
                 line_w = line.iter().map(|tok| tok.w).sum();
                 line_at = line.first().map(|tok| tok.at);
             } else {
-                if !emit(&mut lines, &mut line, begin, false, role, &looks, frame.measure, max_height) {
+                if !emit(
+                    &mut lines,
+                    &mut line,
+                    begin,
+                    false,
+                    role,
+                    &looks,
+                    frame.measure,
+                    max_height,
+                ) {
                     return (lines, begin);
                 }
                 line_w = 0.0;
@@ -984,14 +1509,28 @@ fn break_lines(
         if ch == ' ' {
             last_space = Some(line.len());
         }
-        line.push(Tok { italic: italic_on, ch, w, at });
+        line.push(Tok {
+            italic: italic_on,
+            ch,
+            w,
+            at,
+        });
         line_w += w;
     }
 
     if !line.is_empty() {
         let begin = line_at.unwrap_or(start);
         let role = role_at(&marks, begin);
-        if !emit(&mut lines, &mut line, begin, false, role, &looks, frame.measure, max_height) {
+        if !emit(
+            &mut lines,
+            &mut line,
+            begin,
+            false,
+            role,
+            &looks,
+            frame.measure,
+            max_height,
+        ) {
             return (lines, begin);
         }
     }
@@ -999,7 +1538,8 @@ fn break_lines(
 }
 
 fn fits(lines: &[Line], line_h: f32, max_height: f32) -> bool {
-    lines.is_empty() || lines.iter().map(|line| line.line_h).sum::<f32>() + line_h <= max_height + 0.5
+    lines.is_empty()
+        || lines.iter().map(|line| line.line_h).sum::<f32>() + line_h <= max_height + 0.5
 }
 
 fn emit(
@@ -1012,7 +1552,11 @@ fn emit(
     measure: f32,
     max_height: f32,
 ) -> bool {
-    let look = if line.is_empty() { &looks[Role::Body as usize] } else { &looks[role as usize] };
+    let look = if line.is_empty() {
+        &looks[Role::Body as usize]
+    } else {
+        &looks[role as usize]
+    };
     if !fits(lines, look.line_h, max_height) {
         return false;
     }
@@ -1032,7 +1576,11 @@ fn emit(
         line.pop();
     }
     let width = line.iter().map(|tok| tok.w).sum::<f32>();
-    let shift = if look.center { ((measure - width) / 2.0).max(0.0) } else { 0.0 };
+    let shift = if look.center {
+        ((measure - width) / 2.0).max(0.0)
+    } else {
+        0.0
+    };
     let mut x = shift;
     let mut glyphs = Vec::with_capacity(line.len());
     for tok in line.drain(..) {
@@ -1088,7 +1636,11 @@ fn mark_paragraphs(words: &str) -> Vec<Mark> {
             if start < index {
                 let role = classify(&words[start..index], after_chapter);
                 after_chapter = role == Role::Label;
-                marks.push(Mark { at: start, role, italic });
+                marks.push(Mark {
+                    at: start,
+                    role,
+                    italic,
+                });
                 italic = italic_scan(&words[start..index], italic);
             }
             index += 2;
@@ -1109,7 +1661,10 @@ fn mark_paragraphs(words: &str) -> Vec<Mark> {
 
 fn classify(text: &str, after_chapter: bool) -> Role {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let shown: String = flat.chars().filter(|ch| *ch != '\u{2039}' && *ch != '\u{203a}').collect();
+    let shown: String = flat
+        .chars()
+        .filter(|ch| *ch != '\u{2039}' && *ch != '\u{203a}')
+        .collect();
     let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
     if shown.starts_with("CHAPTER ") {
         return Role::Label;
@@ -1128,7 +1683,10 @@ fn classify(text: &str, after_chapter: bool) -> Role {
         return Role::Title;
     }
     let letters: Vec<char> = shown.chars().filter(|ch| ch.is_alphabetic()).collect();
-    if letters.len() >= 4 && letters.iter().all(|ch| ch.is_uppercase()) && shown.chars().count() < 100 {
+    if letters.len() >= 4
+        && letters.iter().all(|ch| ch.is_uppercase())
+        && shown.chars().count() < 100
+    {
         return Role::Place;
     }
     Role::Body
@@ -1189,14 +1747,52 @@ fn stamp_page(
     bold_italic: &Font,
     rasters: &mut HashMap<(bool, bool, u32, char), Raster>,
 ) {
-    let faces = Faces { roman, italic, bold, bold_italic };
+    let faces = Faces {
+        roman,
+        italic,
+        bold,
+        bold_italic,
+    };
     page.picture = stamp(page, &faces, rasters);
 }
 
-fn stamp(page: &Page, faces: &Faces, rasters: &mut HashMap<(bool, bool, u32, char), Raster>) -> Vec<u32> {
+fn stamp(
+    page: &Page,
+    faces: &Faces,
+    rasters: &mut HashMap<(bool, bool, u32, char), Raster>,
+) -> Vec<u32> {
     let mut picture = vec![0; (page.width as usize).saturating_mul(page.height as usize)];
-    paint_page(&mut picture, page.width, page.height, page, 0.0, 0.0, faces, rasters);
+    paint_page(
+        &mut picture,
+        page.width,
+        page.height,
+        page,
+        0.0,
+        0.0,
+        faces,
+        rasters,
+    );
     picture
+}
+
+fn blit_sheet(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    page: &Page,
+    origin_x: f64,
+    origin_y: f64,
+) {
+    blit_picture(
+        buffer,
+        width,
+        height,
+        &page.picture,
+        page.width,
+        page.height,
+        origin_x,
+        origin_y,
+    );
 }
 
 fn blit_picture(
@@ -1271,16 +1867,20 @@ fn paint_page(
         }
         for glyph in &line.glyphs {
             let px_bits = line.px.to_bits();
-            let raster = rasters.entry((glyph.bold, glyph.italic, px_bits, glyph.ch)).or_insert_with(|| {
-                let (metrics, bitmap) = faces.pick(glyph.bold, glyph.italic).rasterize(glyph.ch, line.px);
-                Raster {
-                    xmin: metrics.xmin,
-                    ymin: metrics.ymin,
-                    width: metrics.width,
-                    height: metrics.height,
-                    bitmap,
-                }
-            });
+            let raster = rasters
+                .entry((glyph.bold, glyph.italic, px_bits, glyph.ch))
+                .or_insert_with(|| {
+                    let (metrics, bitmap) = faces
+                        .pick(glyph.bold, glyph.italic)
+                        .rasterize(glyph.ch, line.px);
+                    Raster {
+                        xmin: metrics.xmin,
+                        ymin: metrics.ymin,
+                        width: metrics.width,
+                        height: metrics.height,
+                        bitmap,
+                    }
+                });
             blit_glyph(
                 buffer,
                 width,
@@ -1293,7 +1893,16 @@ fn paint_page(
     }
 }
 
-fn fill_rect(buffer: &mut [u32], width: u32, height: u32, x: i32, y: i32, rect_w: u32, rect_h: u32, color: u32) {
+fn fill_rect(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    rect_w: u32,
+    rect_h: u32,
+    color: u32,
+) {
     for row in 0..rect_h {
         let dest_y = y + row as i32;
         if dest_y < 0 || dest_y >= height as i32 {
@@ -1310,7 +1919,14 @@ fn fill_rect(buffer: &mut [u32], width: u32, height: u32, x: i32, y: i32, rect_w
     }
 }
 
-fn blit_glyph(buffer: &mut [u32], width: u32, height: u32, raster: &Raster, pen_x: i32, baseline: i32) {
+fn blit_glyph(
+    buffer: &mut [u32],
+    width: u32,
+    height: u32,
+    raster: &Raster,
+    pen_x: i32,
+    baseline: i32,
+) {
     if raster.width == 0 || raster.height == 0 {
         return;
     }
@@ -1349,12 +1965,14 @@ fn ink(bg: u32, alpha: u8) -> u32 {
 fn load_font(path: &str) -> Font {
     let bytes = std::fs::read(path).unwrap_or_else(|err| panic!("cannot read {path}: {err}"));
     let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-    Font::from_bytes(bytes, FontSettings::default()).unwrap_or_else(|err| panic!("cannot use {path}: {err}"))
+    Font::from_bytes(bytes, FontSettings::default())
+        .unwrap_or_else(|err| panic!("cannot use {path}: {err}"))
 }
 
 fn load_book() -> (Cover, String) {
     let file = std::fs::File::open(BOOK).unwrap_or_else(|err| panic!("cannot open {BOOK}: {err}"));
-    let mut archive = zip::ZipArchive::new(file).unwrap_or_else(|err| panic!("cannot read {BOOK}: {err}"));
+    let mut archive =
+        zip::ZipArchive::new(file).unwrap_or_else(|err| panic!("cannot read {BOOK}: {err}"));
 
     let mut cover_bytes = Vec::new();
     archive
@@ -1380,9 +1998,17 @@ fn load_book() -> (Cover, String) {
         .unwrap_or_else(|err| panic!("no words.txt in {BOOK}: {err}"))
         .read_to_end(&mut word_bytes)
         .unwrap_or_else(|err| panic!("cannot read words.txt: {err}"));
-    let words = String::from_utf8(word_bytes).unwrap_or_else(|err| panic!("words.txt is not utf-8: {err}"));
+    let words =
+        String::from_utf8(word_bytes).unwrap_or_else(|err| panic!("words.txt is not utf-8: {err}"));
 
-    (Cover { width, height, pixels }, words)
+    (
+        Cover {
+            width,
+            height,
+            pixels,
+        },
+        words,
+    )
 }
 
 fn main() {
@@ -1405,7 +2031,7 @@ fn main() {
         shift: 0.0,
         spread: None,
         glide: None,
-        pending: 0,
+        goal: 0,
         dragging: false,
         quiet: None,
         rasters: HashMap::new(),
@@ -1444,11 +2070,25 @@ mod tests {
         }
     }
 
-    fn laid(words: &str, start: usize, faces: &Faces, marks: &[Mark], width: u32, height: u32) -> Page {
+    fn laid(
+        words: &str,
+        start: usize,
+        faces: &Faces,
+        marks: &[Mark],
+        width: u32,
+        height: u32,
+    ) -> Page {
         layout_page(words, start, faces, marks, width, height, 1.0)
     }
 
-    fn before(words: &str, start: usize, faces: &Faces, marks: &[Mark], width: u32, height: u32) -> Option<Page> {
+    fn before(
+        words: &str,
+        start: usize,
+        faces: &Faces,
+        marks: &[Mark],
+        width: u32,
+        height: u32,
+    ) -> Option<Page> {
         page_before(
             words,
             start,
@@ -1470,12 +2110,28 @@ mod tests {
         let words = "To Professoressa Hilary\n\nA word ‹italic› here\n";
         let marks = mark_paragraphs(words);
         let page = laid(words, 0, &faces, &marks, 900, 400);
-        let line = |n: usize| page.lines[n].glyphs.iter().map(|glyph| glyph.ch).collect::<String>();
+        let line = |n: usize| {
+            page.lines[n]
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.ch)
+                .collect::<String>()
+        };
         assert_eq!(line(0), "To Professoressa Hilary");
         assert!(page.lines[1].glyphs.is_empty());
         assert_eq!(line(2), "A word italic here");
-        assert!(page.lines[2].glyphs.iter().any(|glyph| glyph.italic && glyph.ch == 'i'));
-        assert!(page.lines[2].glyphs.iter().any(|glyph| !glyph.italic && glyph.ch == 'A'));
+        assert!(
+            page.lines[2]
+                .glyphs
+                .iter()
+                .any(|glyph| glyph.italic && glyph.ch == 'i')
+        );
+        assert!(
+            page.lines[2]
+                .glyphs
+                .iter()
+                .any(|glyph| !glyph.italic && glyph.ch == 'A')
+        );
     }
 
     #[test]
@@ -1487,19 +2143,39 @@ mod tests {
         let mut rasters = HashMap::new();
         let picture = stamp(&page, &faces, &mut rasters);
         let mut buffer = vec![0u32; 400 * 80];
-        blit_picture(&mut buffer, 400, 80, &picture, page.width, page.height, 0.0, 0.0);
-        let rows: Vec<usize> = (0..80).filter(|y| (0..400).any(|x| buffer[y * 400 + x] != PAPER)).collect();
+        blit_picture(
+            &mut buffer,
+            400,
+            80,
+            &picture,
+            page.width,
+            page.height,
+            0.0,
+            0.0,
+        );
+        let rows: Vec<usize> = (0..80)
+            .filter(|y| (0..400).any(|x| buffer[y * 400 + x] != PAPER))
+            .collect();
         let baseline = (page.margin_y + page.lines[0].ascent).round() as usize;
         assert!(!rows.is_empty(), "T drew nothing");
-        assert!(rows[0] < baseline, "T is below its baseline: rows {rows:?} baseline {baseline}");
-        assert!(*rows.last().unwrap() <= baseline + 2, "T hangs far below its baseline: rows {rows:?}");
+        assert!(
+            rows[0] < baseline,
+            "T is below its baseline: rows {rows:?} baseline {baseline}"
+        );
+        assert!(
+            *rows.last().unwrap() <= baseline + 2,
+            "T hangs far below its baseline: rows {rows:?}"
+        );
     }
 
     #[test]
     fn a_page_ends_where_the_next_one_begins() {
         let loaded = Loaded::new();
         let faces = loaded.faces();
-        let words = (0..80).map(|n| format!("line {n} of the book")).collect::<Vec<_>>().join("\n");
+        let words = (0..80)
+            .map(|n| format!("line {n} of the book"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let marks = mark_paragraphs(&words);
         let page = laid(&words, 0, &faces, &marks, 400, 200);
         assert!(page.end > page.start);
@@ -1524,7 +2200,12 @@ mod tests {
         let page = laid(&words, 0, &faces, &marks, 320, 180);
         assert!(page.end < words.len());
         let next = laid(&words, page.end, &faces, &marks, 320, 180);
-        assert!(next.lines.iter().flat_map(|line| &line.glyphs).any(|glyph| glyph.italic));
+        assert!(
+            next.lines
+                .iter()
+                .flat_map(|line| &line.glyphs)
+                .any(|glyph| glyph.italic)
+        );
     }
 
     #[test]
@@ -1544,7 +2225,10 @@ Into the woods young Actaeon unleashed\n\n";
         let page = laid(words, 0, &faces, &marks, 900, 1400);
         let text = |line: &Line| line.glyphs.iter().map(|glyph| glyph.ch).collect::<String>();
         let find = |needle: &str| {
-            page.lines.iter().find(|line| text(line) == needle).unwrap_or_else(|| panic!("missing {needle}"))
+            page.lines
+                .iter()
+                .find(|line| text(line) == needle)
+                .unwrap_or_else(|| panic!("missing {needle}"))
         };
         let note = find("A Note on Translation");
         let body = find("The translations are all my own.");
@@ -1574,7 +2258,10 @@ Into the woods young Actaeon unleashed\n\n";
         let elapsed = started.elapsed();
         assert!(page.lines.len() < 80, "the first page held the book");
         assert!(next.end < words.len() / 4, "two pages reached {}", next.end);
-        assert!(elapsed < Duration::from_millis(80), "two pages took {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(80),
+            "two pages took {elapsed:?}"
+        );
         let again = laid(&words, page.start, &faces, &marks, 1200, 800);
         assert_eq!(again.start, page.start);
         assert!(again.end >= page.end);
@@ -1585,10 +2272,79 @@ Into the woods young Actaeon unleashed\n\n";
         let third = laid(&words, next.end, &faces, &marks, 960, 600);
         let _ = stamp(&third, &faces, &mut rasters);
         let late = laid(&words, words.len() / 2, &faces, &marks, 960, 600);
-        let back = before(&words, late.end, &faces, &marks, 960, 600).expect("a page in the middle, from the far side");
+        let back = before(&words, late.end, &faces, &marks, 960, 600)
+            .expect("a page in the middle, from the far side");
         assert!(back.end > back.start);
         assert!(back.end <= late.end);
         let turn = warm.elapsed();
-        assert!(turn < Duration::from_millis(80), "a later turn took {turn:?}");
+        assert!(
+            turn < Duration::from_millis(80),
+            "a later turn took {turn:?}"
+        );
+    }
+
+    #[test]
+    fn a_turn_lands_the_next_sheet_where_this_one_sat() {
+        let page_x = 100.0;
+        let window_w = 500u32;
+        let step = turn_step(window_w, page_x);
+        let (_, ahead, behind) = neighbor_x(page_x, step, 0.0);
+        assert!(
+            (ahead - window_w as f64).abs() < 1e-9,
+            "the next sheet starts just off the right edge"
+        );
+        assert!((behind - (page_x - step)).abs() < 1e-9);
+        let (here, ahead, _) = neighbor_x(page_x, step, step);
+        assert!(
+            (ahead - page_x).abs() < 1e-9,
+            "the next sheet lands where this one sat"
+        );
+        assert!((here - (page_x - step)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_turn_eases_out() {
+        assert!((ease_out(0.0) - 0.0).abs() < 1e-9);
+        assert!((ease_out(1.0) - 1.0).abs() < 1e-9);
+        assert!(ease_out(0.5) > 0.5);
+    }
+
+    #[test]
+    fn one_page_from_rest_keeps_the_turn() {
+        let step = 800.0;
+        let duration = glide_duration(step, 0.0, step);
+        assert!((duration.as_secs_f64() - TURN.as_secs_f64()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_second_press_at_launch_keeps_the_speed() {
+        let step = 800.0;
+        let launch = glide_velocity(0.0, step, 0.0, TURN);
+        let duration = glide_duration(2.0 * step, launch, step);
+        assert!((duration.as_secs_f64() - 2.0 * TURN.as_secs_f64()).abs() < 1e-6);
+        let continued = glide_velocity(0.0, 2.0 * step, 0.0, duration);
+        assert!((continued - launch).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_press_during_the_settle_does_not_crawl() {
+        let step = 800.0;
+        let slow = 0.2 * step / TURN.as_secs_f64();
+        let remaining = 1.2 * step;
+        let duration = glide_duration(remaining, slow, step);
+        let per_step = TURN.as_secs_f64() * 1.2;
+        assert!((duration.as_secs_f64() - per_step).abs() < 1e-6);
+    }
+
+    #[test]
+    fn crossing_a_page_keeps_the_same_glide() {
+        let step = 500.0;
+        let from = 0.0;
+        let to = 2.0 * step;
+        let t = 0.3;
+        let shift = from + (to - from) * ease_out(t);
+        assert!(shift > step);
+        let still = (from - step) + ((to - step) - (from - step)) * ease_out(t);
+        assert!((still - (shift - step)).abs() < 1e-6);
     }
 }
