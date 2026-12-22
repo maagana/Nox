@@ -3,8 +3,10 @@
 // The wheel and the arrow keys turn that page sideways.
 // Escape goes back to the shelf. The book keeps its place, even after Nox closes.
 // A drag across the words selects them. Ctrl+C copies that selection.
+// H highlights it. Each press is the next ink in a fixed order, and plain comes last.
 // The path is fixed on purpose: this step shows one book, not a shelf of choices.
 
+mod highlight;
 mod keep;
 
 use std::collections::HashMap;
@@ -14,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use crate::highlight::{Cycle, Highlight, ink_at, lay, shade};
 use arboard::{Clipboard, LinuxClipboardKind, SetExtLinux};
 use fontdue::{Font, FontSettings};
 use softbuffer::{Context, Surface};
@@ -46,6 +49,8 @@ const PAGE_RATIO: f64 = 0.66;
 const TURN: Duration = Duration::from_millis(340);
 /// How long a page stays open before its place is written into the book.
 const PAUSE: Duration = Duration::from_secs(3);
+/// How long after the last H a highlight is. Pressing through the inks is one save.
+const DRY: Duration = Duration::from_secs(1);
 /// How long the mouse lies still before the pointer leaves the page.
 const STILL: Duration = Duration::from_secs(3);
 /// The pace of a held arrow key, one page each.
@@ -60,6 +65,24 @@ enum Theme {
     Dark,
     Light,
 }
+
+/// Everything besides the words that decides how a page is drawn.
+#[derive(Clone, Copy)]
+struct Dress<'a> {
+    theme: Theme,
+    highlights: &'a [Highlight],
+    /// Goes up with every change to the highlights.
+    revision: u32,
+}
+
+impl Dress<'_> {
+    fn worn(&self) -> Worn {
+        (self.theme, self.revision)
+    }
+}
+
+/// What a picture was drawn with, to tell whether it is out of date.
+type Worn = (Theme, u32);
 
 impl Theme {
     fn paper(self) -> u32 {
@@ -185,7 +208,7 @@ struct Page {
     /// The sheet, drawn once. A turn copies this picture.
     picture: Vec<u32>,
     /// The colors in that picture. None until it is drawn.
-    drawn_in: Option<Theme>,
+    drawn_in: Option<Worn>,
 }
 
 #[derive(Clone, Copy)]
@@ -217,8 +240,8 @@ impl Spread {
         Some(self.starts[index.checked_sub(1)?])
     }
 
-    /// A page that shows at this shift but still has the other theme's colors.
-    fn stale_on_screen(&mut self, theme: Theme, shift: f64) -> Option<&mut Page> {
+    /// A page that shows at this shift but is out of date.
+    fn stale_on_screen(&mut self, worn: Worn, shift: f64) -> Option<&mut Page> {
         let beside = if shift > 0.0 {
             self.next.as_mut()
         } else if shift < 0.0 {
@@ -229,11 +252,11 @@ impl Spread {
         [Some(&mut self.current), beside]
             .into_iter()
             .flatten()
-            .find(|page| page.drawn_in != Some(theme))
+            .find(|page| page.drawn_in != Some(worn))
     }
 
-    /// Any page still in the other theme's colors, nearest first.
-    fn stale(&mut self, theme: Theme) -> Option<&mut Page> {
+    /// Any page that is out of date, nearest first.
+    fn stale(&mut self, worn: Worn) -> Option<&mut Page> {
         [
             Some(&mut self.current),
             self.next.as_mut(),
@@ -243,7 +266,7 @@ impl Spread {
         ]
         .into_iter()
         .flatten()
-        .find(|page| page.drawn_in != Some(theme))
+        .find(|page| page.drawn_in != Some(worn))
     }
 }
 
@@ -300,6 +323,13 @@ struct App {
     /// The place already in the file, and when the reader last moved from it.
     saved: usize,
     moved: Option<Instant>,
+    /// Oldest first. No two share a word.
+    highlights: Vec<Highlight>,
+    revision: u32,
+    /// The words H is working on. While it is, the selection is not drawn over them.
+    cycle: Option<Cycle>,
+    /// When H last changed something that is not in the file yet.
+    marked: Option<Instant>,
     /// Both are None in a test, so a test never writes to the real ones.
     keeper: Option<keep::Keeper>,
     theme_file: Option<PathBuf>,
@@ -397,7 +427,7 @@ impl ApplicationHandler for App {
             // The release goes to another window, so stop here.
             WindowEvent::Focused(false) => {
                 self.let_go();
-                self.save_place();
+                self.save_marks();
             }
             WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
             WindowEvent::MouseWheel { delta, phase, .. } => self.turn_page(delta, phase),
@@ -432,6 +462,10 @@ impl App {
             kept: 0,
             saved: 0,
             moved: None,
+            highlights: Vec::new(),
+            revision: 0,
+            cycle: None,
+            marked: None,
             keeper: None,
             theme_file: None,
             shift: 0.0,
@@ -500,9 +534,10 @@ impl App {
         self.anchor = None;
         self.focus = None;
         self.selecting = false;
+        self.cycle = None;
         self.last_click = None;
         self.reading = false;
-        self.save_place();
+        self.save_marks();
         self.stir(Instant::now());
         self.aim();
         self.ask_frame();
@@ -797,23 +832,67 @@ impl App {
 
     /// Saves once the reader has stayed on a page. Until then, answers when to look again.
     fn save_after_pause(&mut self, now: Instant) -> Option<Instant> {
-        let due = self.moved? + PAUSE;
+        let moved = self.moved.map(|at| at + PAUSE);
+        let marked = self.marked.map(|at| at + DRY);
+        let due = [moved, marked].into_iter().flatten().min()?;
         if now < due {
             return Some(due);
         }
-        self.save_place();
+        self.save_marks();
         None
     }
 
-    fn save_place(&mut self) {
+    fn save_marks(&mut self) {
         self.moved = None;
-        if self.kept == self.saved {
+        if self.kept == self.saved && self.marked.is_none() {
             return;
         }
+        self.marked = None;
         self.saved = self.kept;
         if let Some(keeper) = &self.keeper {
-            keeper.bookmark(self.kept);
+            keeper.save(keep::Marks {
+                bookmark: self.kept,
+                highlights: self.highlights.iter().map(Highlight::line).collect(),
+            });
         }
+    }
+
+    /// Takes in the lines it understands and answers with those. Should two of them
+    /// share a word, the later line wins, as it would have on the page.
+    fn open_highlights(&mut self, lines: &[String]) -> Vec<String> {
+        let mut known = Vec::new();
+        for line in lines {
+            if let Some(one) = Highlight::read(line, &self.words) {
+                let ink = Some(one.ink);
+                self.highlights = lay(&self.highlights, one.from, one.to, ink, &self.words);
+                known.push(line.clone());
+            }
+        }
+        known
+    }
+
+    /// H. Moves the selected words, or the highlight that was clicked, to the next ink.
+    fn press_h(&mut self, now: Instant) {
+        if !self.reading || self.selecting {
+            return;
+        }
+        if self.cycle.is_none() {
+            self.cycle = match self.selection() {
+                Some((lo, hi)) => Cycle::on_words(lo, hi, &self.words, &self.highlights),
+                None => self.focus.and_then(|at| Cycle::on_click(at, &self.words, &self.highlights)),
+            };
+        }
+        // After a page turn the words may be out of sight. Nothing changes unseen.
+        let page = self.spread.as_ref().map(|spread| &spread.current);
+        let seen = |cycle: &&mut Cycle| page.is_some_and(|page| cycle.touches(page.start, page.end));
+        let Some(cycle) = self.cycle.as_mut().filter(seen) else {
+            self.cycle = None;
+            return;
+        };
+        cycle.press(&self.words, &mut self.highlights);
+        self.revision = self.revision.wrapping_add(1);
+        self.marked = Some(now);
+        self.ask_frame();
     }
 
     fn step_glide(&mut self) {
@@ -998,7 +1077,11 @@ impl App {
             &self.bold,
             &self.bold_italic,
             &mut self.rasters,
-            self.theme,
+            Dress {
+                theme: self.theme,
+                highlights: &self.highlights,
+                revision: self.revision,
+            },
         );
         if let Some(spread) = &mut self.spread {
             spread.next = Some(next);
@@ -1047,7 +1130,11 @@ impl App {
             self.recolor_on_screen();
             self.aim();
         }
-        let selected = if self.reading { self.selection() } else { None };
+        let selected = if self.reading && self.cycle.is_none() {
+            self.selection()
+        } else {
+            None
+        };
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
@@ -1188,7 +1275,11 @@ impl App {
             &self.bold,
             &self.bold_italic,
             &mut self.rasters,
-            self.theme,
+            Dress {
+                theme: self.theme,
+                highlights: &self.highlights,
+                revision: self.revision,
+            },
         );
         if let Some(page) = &mut next {
             stamp_page(
@@ -1198,7 +1289,11 @@ impl App {
                 &self.bold,
                 &self.bold_italic,
                 &mut self.rasters,
-                self.theme,
+                Dress {
+                    theme: self.theme,
+                    highlights: &self.highlights,
+                    revision: self.revision,
+                },
             );
         }
         self.place = current.start;
@@ -1377,7 +1472,11 @@ impl App {
             &self.bold,
             &self.bold_italic,
             &mut self.rasters,
-            self.theme,
+            Dress {
+                theme: self.theme,
+                highlights: &self.highlights,
+                revision: self.revision,
+            },
         );
         Some(page)
     }
@@ -1426,6 +1525,7 @@ impl App {
             return;
         }
         self.fit();
+        self.cycle = None;
         let Some(at) = self.caret_at_cursor() else {
             self.anchor = None;
             self.focus = None;
@@ -1488,6 +1588,14 @@ impl App {
             self.go_home();
             return;
         }
+        let plain = !self.mods.control_key() && !self.mods.alt_key() && !self.mods.super_key();
+        if plain && matches!(&event.logical_key, Key::Character(text) if text.eq_ignore_ascii_case("h"))
+        {
+            if !event.repeat {
+                self.press_h(Instant::now());
+            }
+            return;
+        }
         let copy = ctrl
             && matches!(&event.logical_key, Key::Character(text) if text.eq_ignore_ascii_case("c"));
         if copy {
@@ -1513,7 +1621,7 @@ impl App {
         let Some(spread) = &mut self.spread else {
             return;
         };
-        while let Some(page) = spread.stale_on_screen(self.theme, self.shift) {
+        while let Some(page) = spread.stale_on_screen((self.theme, self.revision), self.shift) {
             stamp_page(
                 page,
                 &self.roman,
@@ -1521,7 +1629,11 @@ impl App {
                 &self.bold,
                 &self.bold_italic,
                 &mut self.rasters,
-                self.theme,
+                Dress {
+                    theme: self.theme,
+                    highlights: &self.highlights,
+                    revision: self.revision,
+                },
             );
         }
     }
@@ -1531,7 +1643,7 @@ impl App {
         let Some(page) = self
             .spread
             .as_mut()
-            .and_then(|spread| spread.stale(self.theme))
+            .and_then(|spread| spread.stale((self.theme, self.revision)))
         else {
             return false;
         };
@@ -1542,7 +1654,11 @@ impl App {
             &self.bold,
             &self.bold_italic,
             &mut self.rasters,
-            self.theme,
+            Dress {
+                theme: self.theme,
+                highlights: &self.highlights,
+                revision: self.revision,
+            },
         );
         true
     }
@@ -2260,7 +2376,7 @@ fn stamp_page(
     bold: &Font,
     bold_italic: &Font,
     rasters: &mut HashMap<(bool, bool, u32, char), Raster>,
-    theme: Theme,
+    dress: Dress,
 ) {
     let faces = Faces {
         roman,
@@ -2268,15 +2384,15 @@ fn stamp_page(
         bold,
         bold_italic,
     };
-    page.picture = stamp(page, &faces, rasters, theme);
-    page.drawn_in = Some(theme);
+    page.picture = stamp(page, &faces, rasters, dress);
+    page.drawn_in = Some(dress.worn());
 }
 
 fn stamp(
     page: &Page,
     faces: &Faces,
     rasters: &mut HashMap<(bool, bool, u32, char), Raster>,
-    theme: Theme,
+    dress: Dress,
 ) -> Vec<u32> {
     let mut picture = vec![0; (page.width as usize).saturating_mul(page.height as usize)];
     paint_page(
@@ -2288,7 +2404,7 @@ fn stamp(
         0.0,
         faces,
         rasters,
-        theme,
+        dress,
     );
     picture
 }
@@ -2369,7 +2485,7 @@ fn paint_page(
     origin_y: f64,
     faces: &Faces,
     rasters: &mut HashMap<(bool, bool, u32, char), Raster>,
-    theme: Theme,
+    dress: Dress,
 ) {
     fill_rect(
         buffer,
@@ -2379,8 +2495,15 @@ fn paint_page(
         origin_y.round() as i32,
         page.width,
         page.height,
-        theme.paper(),
+        dress.theme.paper(),
     );
+    let near: Vec<Highlight> = dress
+        .highlights
+        .iter()
+        .filter(|one| one.from < page.end && page.start < one.to)
+        .copied()
+        .collect();
+    let left = origin_x + page.margin_x as f64;
     let mut top = origin_y as f32 + page.margin_y;
     for line in &page.lines {
         let baseline = top + line.ascent;
@@ -2390,6 +2513,29 @@ fn paint_page(
         }
         if baseline - line.ascent > height as f32 {
             break;
+        }
+        // Ink first, letters over it. Letters in the same ink share one band.
+        if !near.is_empty() {
+            for band in line.glyphs.chunk_by(|a, b| ink_at(&near, a.at) == ink_at(&near, b.at)) {
+                let Some(ink) = ink_at(&near, band[0].at) else {
+                    continue;
+                };
+                let last = &band[band.len() - 1];
+                let x0 = (left + band[0].x as f64).round() as i32;
+                let x1 = (left + (last.x + last.w) as f64).round() as i32;
+                let y0 = (top - line.line_h).round() as i32;
+                let y1 = top.round() as i32;
+                fill_rect(
+                    buffer,
+                    width,
+                    height,
+                    x0,
+                    y0,
+                    (x1 - x0).max(0) as u32,
+                    (y1 - y0).max(0) as u32,
+                    shade(ink, dress.theme),
+                );
+            }
         }
         for glyph in &line.glyphs {
             let px_bits = line.px.to_bits();
@@ -2412,9 +2558,9 @@ fn paint_page(
                 width,
                 height,
                 raster,
-                (origin_x + page.margin_x as f64 + glyph.x as f64).round() as i32,
+                (left + glyph.x as f64).round() as i32,
                 baseline.round() as i32,
-                theme.ink(),
+                dress.theme.ink(),
             );
         }
     }
@@ -2792,7 +2938,8 @@ fn main() {
     let book = PathBuf::from(BOOK);
     app.kept = keep::read_bookmark(&book, &app.words);
     app.saved = app.kept;
-    app.keeper = Some(keep::Keeper::new(book, &app.words));
+    let known = app.open_highlights(&keep::read_highlights(&book));
+    app.keeper = Some(keep::Keeper::new(book, &app.words, known));
     app.theme_file = keep::theme_file();
     if let Some(file) = &app.theme_file {
         app.theme = Theme::read(file);
@@ -2803,6 +2950,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bare(theme: Theme) -> Dress<'static> {
+        Dress {
+            theme,
+            highlights: &[],
+            revision: 0,
+        }
+    }
 
     struct Loaded {
         roman: Font,
@@ -2884,7 +3039,7 @@ mod tests {
         let marks = mark_paragraphs("To");
         let page = laid("To", 0, &faces, &marks, 400, 80);
         let mut rasters = HashMap::new();
-        let picture = stamp(&page, &faces, &mut rasters, Theme::Light);
+        let picture = stamp(&page, &faces, &mut rasters, bare(Theme::Light));
         let mut buffer = vec![0u32; 400 * 80];
         blit_picture(
             &mut buffer,
@@ -3005,10 +3160,10 @@ Into the woods young Actaeon unleashed\n\n";
         assert!(again.end >= page.end);
         let mut rasters = HashMap::new();
         let warm = Instant::now();
-        let _ = stamp(&page, &faces, &mut rasters, Theme::Light);
-        let _ = stamp(&next, &faces, &mut rasters, Theme::Light);
+        let _ = stamp(&page, &faces, &mut rasters, bare(Theme::Light));
+        let _ = stamp(&next, &faces, &mut rasters, bare(Theme::Light));
         let third = laid(&words, next.end, &faces, &marks, 960, 600);
-        let _ = stamp(&third, &faces, &mut rasters, Theme::Light);
+        let _ = stamp(&third, &faces, &mut rasters, bare(Theme::Light));
         let late = laid(&words, words.len() / 2, &faces, &marks, 960, 600);
         assert!(late.end > late.start);
         let turn = warm.elapsed();
@@ -3190,7 +3345,7 @@ Into the woods young Actaeon unleashed\n\n";
         let page = laid(words, 0, &faces, &marks, 400, 120);
         let mut rasters = HashMap::new();
         for theme in [Theme::Dark, Theme::Light] {
-            let picture = stamp(&page, &faces, &mut rasters, theme);
+            let picture = stamp(&page, &faces, &mut rasters, bare(theme));
             let (w, h) = (page.width as usize, page.height as usize);
             for y in 0..h {
                 assert_eq!(picture[y * w], theme.paper());
@@ -3211,7 +3366,7 @@ Into the woods young Actaeon unleashed\n\n";
         let marks = mark_paragraphs(words);
         let mut page = laid(words, 0, &faces, &marks, 400, 120);
         let mut rasters = HashMap::new();
-        page.picture = stamp(&page, &faces, &mut rasters, Theme::Light);
+        page.picture = stamp(&page, &faces, &mut rasters, bare(Theme::Light));
         let mut buffer = vec![0u32; 400 * 120];
         blit_sheet(&mut buffer, 400, 120, &page, 0.0, 0.0, Some((0, words.len())), Theme::Light);
         let run = &selection_runs(&page, 0, words.len())[0];
@@ -3259,7 +3414,7 @@ Into the woods young Actaeon unleashed\n\n";
                 &loaded.bold,
                 &loaded.bold_italic,
                 &mut rasters,
-                theme,
+                bare(theme),
             );
         };
         let mut dark = || {
@@ -3279,21 +3434,21 @@ Into the woods young Actaeon unleashed\n\n";
             staged_next: Some(dark()),
             staged_prev: None,
         };
-        assert!(spread.stale(Theme::Dark).is_none());
+        assert!(spread.stale((Theme::Dark, 0)).is_none());
 
         // At rest only the page in view has to change before the frame.
-        draw(spread.stale_on_screen(Theme::Light, 0.0).unwrap(), Theme::Light);
+        draw(spread.stale_on_screen((Theme::Light, 0), 0.0).unwrap(), Theme::Light);
         assert_eq!(spread.current.picture[0], Theme::Light.paper());
-        assert!(spread.stale_on_screen(Theme::Light, 0.0).is_none());
+        assert!(spread.stale_on_screen((Theme::Light, 0), 0.0).is_none());
 
         // A turn that starts at once must not show the old colors.
-        draw(spread.stale_on_screen(Theme::Light, 5.0).unwrap(), Theme::Light);
-        assert_eq!(spread.next.as_ref().unwrap().drawn_in, Some(Theme::Light));
-        assert!(spread.stale_on_screen(Theme::Light, 5.0).is_none());
-        assert!(spread.stale_on_screen(Theme::Light, -5.0).is_some());
+        draw(spread.stale_on_screen((Theme::Light, 0), 5.0).unwrap(), Theme::Light);
+        assert_eq!(spread.next.as_ref().unwrap().drawn_in, Some((Theme::Light, 0)));
+        assert!(spread.stale_on_screen((Theme::Light, 0), 5.0).is_none());
+        assert!(spread.stale_on_screen((Theme::Light, 0), -5.0).is_some());
 
         let mut hidden = 0;
-        while let Some(page) = spread.stale(Theme::Light) {
+        while let Some(page) = spread.stale((Theme::Light, 0)) {
             draw(page, Theme::Light);
             hidden += 1;
         }
@@ -3692,5 +3847,76 @@ Into the woods young Actaeon unleashed\n\n";
 
         app.go_home();
         assert!(!app.hidden, "escape gives the pointer back");
+    }
+
+    #[test]
+    fn h_highlights_the_selection_and_the_book_hears_of_it_once() {
+        let mut app = app_with(small_book());
+        app.open_book();
+        app.ensure_spread(900, 700, 1.0);
+        let now = Instant::now();
+        app.press_h(now);
+        assert!(app.highlights.is_empty(), "H without a selection does nothing");
+
+        let from = app.words.find("word1x0x3").unwrap();
+        (app.anchor, app.focus) = (Some(from), Some(from + 9));
+        app.press_h(now);
+        assert_eq!(app.highlights, [Highlight { from, to: from + 9, ink: 0 }]);
+        app.press_h(now);
+        assert_eq!(app.highlights.len(), 1);
+        assert_eq!(app.highlights[0].ink, 1);
+
+        // The page takes the ink on its next frame, and only where the words are.
+        app.recolor_on_screen();
+        let picture = &app.spread.as_ref().unwrap().current.picture;
+        let orange = shade(1, Theme::Dark);
+        assert!(picture.contains(&orange));
+        assert!(!picture.contains(&shade(0, Theme::Dark)), "the first ink stayed behind");
+
+        assert_eq!(app.save_after_pause(now), Some(now + DRY));
+        assert_eq!(app.save_after_pause(now + DRY), None);
+        assert!(app.marked.is_none());
+
+        // A click on it later goes on from orange, and plain comes after the last ink.
+        app.cycle = None;
+        (app.anchor, app.focus) = (Some(from + 2), Some(from + 2));
+        app.press_h(now);
+        assert_eq!(app.highlights[0].ink, 2);
+        for _ in 0..3 {
+            app.press_h(now);
+        }
+        assert!(app.highlights.is_empty());
+        app.recolor_on_screen();
+        assert!(!app.spread.as_ref().unwrap().current.picture.contains(&orange));
+    }
+
+    #[test]
+    fn h_leaves_words_on_another_page_alone() {
+        let mut app = app_with(small_book());
+        app.open_book();
+        app.ensure_spread(500, 420, 1.0);
+        let from = app.words.find("word1x0x0").unwrap();
+        (app.anchor, app.focus) = (Some(from), Some(from + 9));
+        while app.place <= from + 9 {
+            app.commit_forward();
+        }
+        app.press_h(Instant::now());
+        assert!(app.highlights.is_empty() && app.marked.is_none());
+    }
+
+    #[test]
+    fn overlaps_already_in_a_book_open_with_the_newest_on_top() {
+        let mut app = app_with(small_book());
+        let from = app.words.find("word1x0x3").unwrap();
+        let lines = [
+            format!("yellow {from}-{}", from + 9),
+            "not a highlight".to_owned(),
+            format!("purple {}-{}", from + 4, from + 9),
+        ];
+        let known = app.open_highlights(&lines);
+        assert_eq!(known, [lines[0].clone(), lines[2].clone()]);
+        assert_eq!(ink_at(&app.highlights, from), Some(0));
+        assert_eq!(ink_at(&app.highlights, from + 4), Some(2));
+        assert_eq!(app.highlights.len(), 2);
     }
 }

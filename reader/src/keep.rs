@@ -1,5 +1,5 @@
-// What Nox remembers. The bookmark belongs to the book, so it is written inside the
-// .nox. The theme belongs to the app, so it sits in the app's own folder.
+// What Nox remembers. The bookmark and highlights belong to the book, so they are
+// written inside the .nox. The theme belongs to the app, so it sits in the app's own folder.
 // This is the only file that writes to a book.
 
 use std::error::Error;
@@ -17,8 +17,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 type Fallible<T> = Result<T, Box<dyn Error>>;
 
-/// A bookmark is a mark, so it lives beside the highlights to come.
 const BOOKMARK: &str = "marks/bookmark.txt";
+const HIGHLIGHTS: &str = "marks/highlights.txt";
 const WORDS: &str = "words.txt";
 
 /// The byte in the words where the reader left off. A book without a readable
@@ -37,9 +37,30 @@ pub fn read_bookmark(book: &Path, words: &str) -> usize {
     }
 }
 
+/// The highlights in the book, one to a line, oldest first.
+pub fn read_highlights(book: &Path) -> Vec<String> {
+    let read = || -> Fallible<Vec<String>> { lines(&mut ZipArchive::new(File::open(book)?)?) };
+    read().unwrap_or_default()
+}
+
+fn lines(archive: &mut ZipArchive<File>) -> Fallible<Vec<String>> {
+    if archive.index_for_name(HIGHLIGHTS).is_none() {
+        return Ok(Vec::new());
+    }
+    let text = String::from_utf8(entry(archive, HIGHLIGHTS)?)?;
+    Ok(text.lines().map(str::to_owned).collect())
+}
+
+/// What the reader left in the book.
+#[derive(Clone, Debug, Default)]
+pub struct Marks {
+    pub bookmark: usize,
+    pub highlights: Vec<String>,
+}
+
 /// Writes a whole new copy beside the book, checks it, and only then swaps it in.
 /// Whatever goes wrong before the swap, the book on disk is the one from before.
-fn write_bookmark(book: &Path, at: usize, words: u64) -> Fallible<()> {
+fn write_marks(book: &Path, marks: &Marks, words: u64) -> Fallible<()> {
     // A link should keep pointing at the book, not be replaced by one.
     let book = fs::canonicalize(book)?;
     let folder = book.parent().ok_or("the book has no folder")?;
@@ -50,9 +71,9 @@ fn write_bookmark(book: &Path, at: usize, words: u64) -> Fallible<()> {
     let copy = folder.join(hidden);
 
     let file = claim(&copy)?;
-    let written = fill(&book, file, at, words).and_then(|()| {
+    let written = fill(&book, file, marks, words).and_then(|()| {
         fs::set_permissions(&copy, fs::metadata(&book)?.permissions())?;
-        check(&book, &copy, at, words)?;
+        check(&book, &copy, marks, words)?;
         fs::rename(&copy, &book)?;
         Ok(())
     });
@@ -81,7 +102,7 @@ fn claim(copy: &Path) -> Fallible<File> {
     }
 }
 
-fn fill(book: &Path, copy: File, at: usize, words: u64) -> Fallible<()> {
+fn fill(book: &Path, copy: File, marks: &Marks, words: u64) -> Fallible<()> {
     let mut old = ZipArchive::new(File::open(book)?)?;
     if fingerprint(&entry(&mut old, WORDS)?) != words {
         return Err("the words in the file are not the ones on screen".into());
@@ -89,19 +110,25 @@ fn fill(book: &Path, copy: File, at: usize, words: u64) -> Fallible<()> {
     let mut new = ZipWriter::new(copy);
     for index in 0..old.len() {
         let part = old.by_index_raw(index)?;
-        if part.name()? != BOOKMARK {
+        if ![BOOKMARK, HIGHLIGHTS].contains(&&*part.name()?) {
             new.raw_copy_file(part)?;
         }
     }
     let plain = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     new.start_file(BOOKMARK, plain)?;
-    writeln!(new, "byte: {at}")?;
+    writeln!(new, "byte: {}", marks.bookmark)?;
+    if !marks.highlights.is_empty() {
+        new.start_file(HIGHLIGHTS, plain)?;
+        for line in &marks.highlights {
+            writeln!(new, "{line}")?;
+        }
+    }
     new.finish()?.sync_all()?;
     Ok(())
 }
 
 /// Reading a part to its end also checks the checksum stored with it.
-fn check(book: &Path, copy: &Path, at: usize, words: u64) -> Fallible<()> {
+fn check(book: &Path, copy: &Path, marks: &Marks, words: u64) -> Fallible<()> {
     let mut old = ZipArchive::new(File::open(book)?)?;
     let mut new = ZipArchive::new(File::open(copy)?)?;
     for index in 0..new.len() {
@@ -110,7 +137,7 @@ fn check(book: &Path, copy: &Path, at: usize, words: u64) -> Fallible<()> {
     for index in 0..old.len() {
         let part = old.by_index_raw(index)?;
         let (name, crc, size) = (part.name()?.into_owned(), part.crc32(), part.size());
-        if name == BOOKMARK {
+        if name == BOOKMARK || name == HIGHLIGHTS {
             continue;
         }
         let same = new.by_name(&name)?;
@@ -121,8 +148,11 @@ fn check(book: &Path, copy: &Path, at: usize, words: u64) -> Fallible<()> {
     if fingerprint(&entry(&mut new, WORDS)?) != words {
         return Err("the words changed in the copy".into());
     }
-    if entry(&mut new, BOOKMARK)? != format!("byte: {at}\n").as_bytes() {
+    if entry(&mut new, BOOKMARK)? != format!("byte: {}\n", marks.bookmark).as_bytes() {
         return Err("the bookmark did not reach the copy".into());
+    }
+    if lines(&mut new)? != marks.highlights {
+        return Err("the highlights did not reach the copy".into());
     }
     Ok(())
 }
@@ -142,45 +172,54 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 /// Saves on its own thread, because a slow disk must not hold up a page turn.
 /// Dropping it waits for the last save, so closing the window loses nothing.
 pub struct Keeper {
-    places: Option<Sender<usize>>,
+    marks: Option<Sender<Marks>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Keeper {
-    pub fn new(book: PathBuf, words: &str) -> Self {
+    /// `known` is what this window read from the book and understood.
+    pub fn new(book: PathBuf, words: &str, known: Vec<String>) -> Self {
         let words = fingerprint(words.as_bytes());
-        let (places, asked) = channel();
-        let thread = thread::spawn(move || keep(&book, words, &asked));
+        let (marks, asked) = channel();
+        let thread = thread::spawn(move || keep(&book, words, known, &asked));
         Self {
-            places: Some(places),
+            marks: Some(marks),
             thread: Some(thread),
         }
     }
 
-    pub fn bookmark(&self, at: usize) {
-        if let Some(places) = &self.places {
-            let _ = places.send(at);
+    pub fn save(&self, marks: Marks) {
+        if let Some(sender) = &self.marks {
+            let _ = sender.send(marks);
         }
     }
 }
 
 impl Drop for Keeper {
     fn drop(&mut self) {
-        self.places = None;
+        self.marks = None;
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
-fn keep(book: &Path, words: u64, asked: &Receiver<usize>) {
-    while let Ok(mut at) = asked.recv() {
-        // Only the newest place matters.
+fn keep(book: &Path, words: u64, mut known: Vec<String>, asked: &Receiver<Marks>) {
+    while let Ok(mut marks) = asked.recv() {
+        // Only the newest matters.
         while let Ok(newer) = asked.try_recv() {
-            at = newer;
+            marks = newer;
         }
-        if let Err(err) = write_bookmark(book, at, words) {
-            eprintln!("bookmark: {err}");
+        let ours = marks.highlights.clone();
+        // A line this window never knew came from another window, or a newer Nox. It
+        // is not ours to drop.
+        let others = read_highlights(book)
+            .into_iter()
+            .filter(|line| !known.contains(line) && !ours.contains(line));
+        marks.highlights.extend(others);
+        match write_marks(book, &marks, words) {
+            Ok(()) => known = ours,
+            Err(err) => eprintln!("book: {err}"),
         }
     }
 }
@@ -246,6 +285,13 @@ mod tests {
         }
     }
 
+    fn place(bookmark: usize) -> Marks {
+        Marks {
+            bookmark,
+            ..Marks::default()
+        }
+    }
+
     impl Drop for Desk {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
@@ -259,7 +305,7 @@ mod tests {
         let book = desk.book(words);
         assert_eq!(read_bookmark(&book, words), 0);
         for at in [4, 10, 0, 4] {
-            write_bookmark(&book, at, fingerprint(words.as_bytes())).unwrap();
+            write_marks(&book, &place(at), fingerprint(words.as_bytes())).unwrap();
             assert_eq!(read_bookmark(&book, words), at);
         }
         let mut archive = ZipArchive::new(File::open(&book).unwrap()).unwrap();
@@ -276,13 +322,13 @@ mod tests {
         let book = desk.book(words);
         let before = fs::read(&book).unwrap();
         // The file no longer holds the words on screen.
-        assert!(write_bookmark(&book, 4, fingerprint(b"other words")).is_err());
+        assert!(write_marks(&book, &place(4), fingerprint(b"other words")).is_err());
         assert_eq!(fs::read(&book).unwrap(), before);
         assert_eq!(desk.files(), 1);
 
         // Another window is in the middle of saving.
         fs::write(desk.0.join(".A Book.nox.saving"), "").unwrap();
-        assert!(write_bookmark(&book, 4, fingerprint(words.as_bytes())).is_err());
+        assert!(write_marks(&book, &place(4), fingerprint(words.as_bytes())).is_err());
         assert_eq!(fs::read(&book).unwrap(), before);
     }
 
@@ -293,7 +339,7 @@ mod tests {
         let book = desk.book(words);
         // Inside a letter, then past the end.
         for at in [1, 500] {
-            write_bookmark(&book, at, fingerprint(words.as_bytes())).unwrap();
+            write_marks(&book, &place(at), fingerprint(words.as_bytes())).unwrap();
             assert_eq!(read_bookmark(&book, words), 0);
         }
         assert_eq!(read_bookmark(&desk.0.join("missing.nox"), words), 0);
@@ -304,9 +350,9 @@ mod tests {
         let desk = Desk::new("closing");
         let words = "A longer line of words to move through.";
         let book = desk.book(words);
-        let keeper = Keeper::new(book.clone(), words);
+        let keeper = Keeper::new(book.clone(), words, Vec::new());
         for at in 0..20 {
-            keeper.bookmark(at);
+            keeper.save(place(at));
         }
         drop(keeper);
         assert_eq!(read_bookmark(&book, words), 19);
@@ -320,5 +366,40 @@ mod tests {
         assert_eq!(folder(None, path("/h")), Some("/h/.local/state".into()));
         assert_eq!(folder(path("odd"), path("/h")), Some("/h/.local/state".into()));
         assert_eq!(folder(None, None), None);
+    }
+
+    #[test]
+    fn highlights_are_kept_beside_the_bookmark() {
+        let desk = Desk::new("highlights");
+        let words = "Some words to mark.";
+        let book = desk.book(words);
+        let print = fingerprint(words.as_bytes());
+        let mut marks = place(5);
+        for highlights in [vec!["yellow 0-4", "blue 5-10"], vec!["blue 5-10"], vec![]] {
+            marks.highlights = highlights.into_iter().map(str::to_owned).collect();
+            write_marks(&book, &marks, print).unwrap();
+            assert_eq!(read_highlights(&book), marks.highlights);
+            assert_eq!(read_bookmark(&book, words), 5);
+        }
+        assert_eq!(desk.files(), 1);
+    }
+
+    #[test]
+    fn a_line_from_elsewhere_is_never_dropped() {
+        let desk = Desk::new("elsewhere");
+        let words = "Some words to mark.";
+        let book = desk.book(words);
+        let lines = |all: &[&str]| all.iter().map(|one| one.to_string()).collect::<Vec<_>>();
+        let marks = |all: &[&str]| Marks {
+            bookmark: 0,
+            highlights: lines(all),
+        };
+        let print = fingerprint(words.as_bytes());
+        write_marks(&book, &marks(&["yellow 0-4", "glitter 0-4"]), print).unwrap();
+        // This window understood the yellow one, erased it, and added a blue one.
+        let keeper = Keeper::new(book.clone(), words, lines(&["yellow 0-4"]));
+        keeper.save(marks(&["blue 5-10"]));
+        drop(keeper);
+        assert_eq!(read_highlights(&book), lines(&["blue 5-10", "glitter 0-4"]));
     }
 }
