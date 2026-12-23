@@ -1,22 +1,29 @@
-// One window, dark or light. Ctrl+/ switches. The Bruno cover stands in the first place of the shelf.
-// A click on that cover opens a page the same color as the window around it.
+// One window, dark or light. Ctrl+/ switches. It always opens empty.
+// Ctrl+O opens a book, or a folder of books as a shelf of covers. A click on a cover
+// opens that book, on a page the same color as the window around it.
 // The wheel and the arrow keys turn that page sideways.
-// Escape goes back to the shelf. The book keeps its place, even after Nox closes.
+// Escape goes back one step. The book keeps its place, even after Nox closes.
 // A drag across the words selects them. Ctrl+C copies that selection.
 // H highlights it. Each press is the next ink in a fixed order, and plain comes last.
-// The path is fixed on purpose: this step shows one book, not a shelf of choices.
 
 mod highlight;
 mod keep;
+mod picker;
+mod shelf;
 
 use std::collections::HashMap;
+use std::error::Error;
+use std::fs::File;
 use std::io::Read;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc::{Receiver, channel};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::highlight::{Cycle, Highlight, ink_at, lay, shade};
+use crate::shelf::{Shelf, write_centered};
 use arboard::{Clipboard, LinuxClipboardKind, SetExtLinux};
 use fontdue::{Font, FontSettings};
 use softbuffer::{Context, Surface};
@@ -25,20 +32,18 @@ use winit::dpi::LogicalSize;
 use winit::event::{
     ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{CursorIcon, Window, WindowId};
 
-const BOOK: &str = concat!(env!("HOME"), "/Desktop/Giordano Bruno.nox");
 const ROMAN: &str = "/usr/share/fonts/noto/NotoSerif-Regular.ttf";
 const ITALIC: &str = "/usr/share/fonts/noto/NotoSerif-Italic.ttf";
 const BOLD: &str = "/usr/share/fonts/noto/NotoSerif-Bold.ttf";
 const BOLD_ITALIC: &str = "/usr/share/fonts/noto/NotoSerif-BoldItalic.ttf";
 
-const COVER_W: f64 = 200.0;
-const GAP: f64 = 16.0;
-const MARGIN: f64 = 28.0;
+/// One notch of the wheel on the shelf.
+const NOTCH: f64 = 80.0;
 
 const TEXT_PX: f64 = 18.0;
 const PAGE_MARGIN: f64 = 36.0;
@@ -129,12 +134,6 @@ impl Theme {
             Theme::Light => Theme::Dark,
         }
     }
-}
-
-struct Cover {
-    width: u32,
-    height: u32,
-    pixels: Vec<u32>,
 }
 
 struct Placed {
@@ -304,7 +303,15 @@ struct Click {
 
 struct App {
     theme: Theme,
-    cover: Cover,
+    /// Covers the window until the next key or click. It says why nothing opened.
+    notice: Option<String>,
+    /// The folder that was opened. Escape in a book comes back to it.
+    shelf: Option<Shelf>,
+    /// The desktop's picker is open, and what was chosen arrives here.
+    picking: Option<Receiver<Result<Option<PathBuf>, String>>>,
+    /// Wakes the window from another thread. None in a test.
+    wake: Option<EventLoopProxy<()>>,
+    /// The open book. Empty before the first one.
     words: String,
     marks: Vec<Mark>,
     roman: Font,
@@ -367,6 +374,19 @@ struct Raster {
     bitmap: Vec<u8>,
 }
 
+impl Raster {
+    fn new(font: &Font, ch: char, px: f32) -> Self {
+        let (metrics, bitmap) = font.rasterize(ch, px);
+        Self {
+            xmin: metrics.xmin,
+            ymin: metrics.ymin,
+            width: metrics.width,
+            height: metrics.height,
+            bitmap,
+        }
+    }
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -395,7 +415,7 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
-                self.go_home();
+                self.leave_book();
                 event_loop.exit();
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
@@ -437,17 +457,25 @@ impl ApplicationHandler for App {
         }
     }
 
+    /// Another thread has something: a choice from the picker, or a cover.
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, (): ()) {
+        self.hear();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.pump(event_loop);
     }
 }
 
 impl App {
-    fn new(cover: Cover, words: String) -> Self {
+    fn new(words: String) -> Self {
         let marks = mark_paragraphs(&words);
         Self {
             theme: Theme::Dark,
-            cover,
+            notice: None,
+            shelf: None,
+            picking: None,
+            wake: None,
             words,
             marks,
             roman: load_font(ROMAN),
@@ -489,32 +517,112 @@ impl App {
         }
     }
 
-    fn open_if_cover_hit(&mut self) {
-        if self.reading {
+    /// Ctrl+O. The desktop's own window does the choosing, and this one stays as it is
+    /// until something is chosen.
+    fn pick(&mut self) {
+        if self.picking.is_some() {
             return;
         }
-        let Some(window) = &self.window else {
+        let Some(wake) = self.wake.clone() else {
             return;
         };
-        let (x, y, w, h) = cover_slot(window.scale_factor(), &self.cover);
-        let (cx, cy) = self.cursor;
-        let on_cover =
-            cx >= x as f64 && cx < (x + w) as f64 && cy >= y as f64 && cy < (y + h) as f64;
-        if !on_cover {
-            return;
-        }
-        self.open_book();
+        let (sender, receiver) = channel();
+        self.picking = Some(receiver);
+        thread::spawn(move || {
+            let _ = sender.send(picker::ask().map_err(|err| err.to_string()));
+            let _ = wake.send_event(());
+        });
     }
 
-    /// Opens where the reader left off. The pages stay in memory on the shelf, so
-    /// this only shows them again.
-    fn open_book(&mut self) {
+    fn hear(&mut self) {
+        if let Some(Ok(choice)) = self.picking.as_ref().map(|picking| picking.try_recv()) {
+            self.picking = None;
+            match choice {
+                Ok(Some(path)) => self.open(&path),
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("picker: {err}");
+                    self.tell("The desktop has no file picker for Nox to ask.".to_owned());
+                }
+            }
+        }
+        if self.shelf.as_mut().is_some_and(Shelf::take_covers) {
+            self.ask_frame();
+        }
+    }
+
+    fn tell(&mut self, notice: String) {
+        self.notice = Some(notice);
+        self.ask_frame();
+    }
+
+    /// A folder becomes the shelf. A file goes straight to the page.
+    fn open(&mut self, path: &Path) {
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        if !path.is_dir() {
+            match read_words(path) {
+                Ok(words) => self.open_book(path, words),
+                Err(err) => {
+                    eprintln!("{}: {err}", path.display());
+                    self.tell(format!("{name} is not a book Nox can open."));
+                }
+            }
+            return;
+        }
+        match Shelf::read(path) {
+            Ok(shelf) if shelf.is_empty() => self.tell(format!("There are no books in {name}.")),
+            Ok(shelf) => {
+                self.leave_book();
+                self.notice = None;
+                self.shelf = Some(shelf);
+                self.ask_frame();
+            }
+            Err(err) => {
+                eprintln!("{}: {err}", path.display());
+                self.tell(format!("{name} cannot be opened."));
+            }
+        }
+    }
+
+    /// Opens where the reader left off.
+    fn open_book(&mut self, path: &Path, words: String) {
+        self.leave_book();
+        // Waits for the last save, so the same book opened again has its newest marks.
+        self.keeper = None;
+        self.marks = mark_paragraphs(&words);
+        self.words = words;
+        self.spread = None;
+        self.place = 0;
+        self.kept = keep::read_bookmark(path, &self.words);
+        self.saved = self.kept;
+        self.highlights.clear();
+        self.revision = self.revision.wrapping_add(1);
+        let known = self.open_highlights(&keep::read_highlights(path));
+        self.keeper = Some(keep::Keeper::new(path.to_owned(), &self.words, known));
+        self.notice = None;
+        self.show_book();
+    }
+
+    fn show_book(&mut self) {
         self.reading = true;
         self.ask_frame();
     }
 
-    /// Escape. There is nothing to confirm, because nothing waits to be saved.
-    fn go_home(&mut self) {
+    /// Escape: from a notice to what it covers, from a book to its shelf, from a shelf
+    /// to the empty window.
+    fn step_back(&mut self) {
+        if self.notice.take().is_none() {
+            if self.reading {
+                self.leave_book();
+            } else {
+                self.shelf = None;
+            }
+        }
+        self.ask_frame();
+    }
+
+    /// There is nothing to confirm, because nothing waits to be saved.
+    fn leave_book(&mut self) {
         if !self.reading {
             return;
         }
@@ -669,12 +777,19 @@ impl App {
     }
 
     fn turn_page(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
-        if !self.reading {
-            return;
-        }
         let Some(window) = self.window.clone() else {
             return;
         };
+        if !self.reading {
+            if let Some(shelf) = &mut self.shelf {
+                shelf.roll(match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -y as f64 * NOTCH * window.scale_factor(),
+                    MouseScrollDelta::PixelDelta(pos) => -pos.y,
+                });
+                window.request_redraw();
+            }
+            return;
+        }
         let width = window.inner_size().width as f64;
         if width <= 0.0 {
             return;
@@ -1135,6 +1250,12 @@ impl App {
         } else {
             None
         };
+        if let (Some(shelf), Some(wake)) = (&mut self.shelf, &self.wake) {
+            let wake = wake.clone();
+            shelf.fetch_covers(width.get(), scale, move || {
+                let _ = wake.send_event(());
+            });
+        }
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
@@ -1142,7 +1263,21 @@ impl App {
             .resize(width, height)
             .expect("the window refused a size");
         let mut buffer = surface.buffer_mut().expect("the window refused a frame");
-        if self.reading {
+        if let Some(notice) = &self.notice {
+            buffer.fill(self.theme.paper());
+            let (w, h) = (width.get() as i32, height.get() as i32);
+            let edge = w / 10;
+            write_centered(
+                &mut buffer,
+                width.get(),
+                height.get(),
+                scale,
+                &self.roman,
+                notice,
+                (edge, 0, w - 2 * edge, h),
+                self.theme,
+            );
+        } else if self.reading {
             buffer.fill(self.theme.paper());
             let shift = self.shift;
             let (page_x, page_y, _, _) = sheet_box(width.get(), height.get(), scale);
@@ -1186,15 +1321,17 @@ impl App {
                     );
                 }
             }
-        } else {
-            paint_shelf(
+        } else if let Some(shelf) = &mut self.shelf {
+            shelf.paint(
                 &mut buffer,
                 width.get(),
                 height.get(),
                 scale,
-                &self.cover,
+                &self.roman,
                 self.theme,
             );
+        } else {
+            buffer.fill(self.theme.paper());
         }
         buffer.present().expect("the window refused the frame");
         if self.reading {
@@ -1519,9 +1656,24 @@ impl App {
         }
     }
 
+    fn click_shelf(&mut self) {
+        let (Some(window), Some(shelf)) = (&self.window, &self.shelf) else {
+            return;
+        };
+        let (width, scale) = (window.inner_size().width, window.scale_factor());
+        if let Some(book) = shelf.book_at(self.cursor, width, scale) {
+            let book = book.to_owned();
+            self.open(&book);
+        }
+    }
+
     fn press_left(&mut self) {
+        if self.notice.is_some() {
+            self.step_back();
+            return;
+        }
         if !self.reading {
-            self.open_if_cover_hit();
+            self.click_shelf();
             return;
         }
         self.fit();
@@ -1584,8 +1736,19 @@ impl App {
             }
             return;
         }
-        if event.logical_key == Key::Named(NamedKey::Escape) {
-            self.go_home();
+        if ctrl
+            && matches!(&event.logical_key, Key::Character(text) if text.eq_ignore_ascii_case("o"))
+        {
+            if !event.repeat {
+                self.pick();
+            }
+            return;
+        }
+        if self.notice.is_some() || event.logical_key == Key::Named(NamedKey::Escape) {
+            if event.repeat {
+                return;
+            }
+            self.step_back();
             return;
         }
         let plain = !self.mods.control_key() && !self.mods.alt_key() && !self.mods.super_key();
@@ -1852,80 +2015,6 @@ fn layout_sheet(
     };
     let (_, _, page_w, page_h) = sheet_box(width, height, scale);
     layout_page(words, start, &faces, marks, page_w, page_h, scale)
-}
-
-fn cover_slot(scale: f64, cover: &Cover) -> (u32, u32, u32, u32) {
-    let scale = sane_scale(scale);
-    let margin = (MARGIN * scale).round().max(0.0) as u32;
-    let dest_w = (COVER_W * scale).round().max(1.0) as u32;
-    let dest_h = ((dest_w as u64 * cover.height as u64) / cover.width.max(1) as u64).max(1) as u32;
-    (margin, margin, dest_w, dest_h)
-}
-
-fn paint_shelf(
-    buffer: &mut [u32],
-    width: u32,
-    height: u32,
-    scale: f64,
-    cover: &Cover,
-    theme: Theme,
-) {
-    buffer.fill(theme.paper());
-
-    let scale = sane_scale(scale);
-    let margin = (MARGIN * scale).round().max(0.0) as u32;
-    let gap = (GAP * scale).round().max(1.0) as u32;
-    let dest_w = (COVER_W * scale).round().max(1.0) as u32;
-    let dest_h = ((dest_w as u64 * cover.height as u64) / cover.width.max(1) as u64).max(1) as u32;
-    let stride = dest_w + gap;
-    let inner = width.saturating_sub(margin.saturating_mul(2));
-    let places = if inner < dest_w {
-        1
-    } else {
-        1 + (inner - dest_w) / stride
-    };
-
-    let books = 1u32;
-    for i in 0..books {
-        let col = i % places;
-        let shelf = i / places;
-        let origin_x = margin + col * stride;
-        let origin_y = margin + shelf * (dest_h + gap);
-        blit_cover(
-            buffer, width, height, cover, origin_x, origin_y, dest_w, dest_h,
-        );
-    }
-}
-
-fn blit_cover(
-    buffer: &mut [u32],
-    width: u32,
-    height: u32,
-    cover: &Cover,
-    origin_x: u32,
-    origin_y: u32,
-    dest_w: u32,
-    dest_h: u32,
-) {
-    if origin_x >= width || origin_y >= height {
-        return;
-    }
-    for y in 0..dest_h {
-        let dest_y = origin_y + y;
-        if dest_y >= height {
-            break;
-        }
-        let src_y = ((y as u64 * cover.height as u64) / dest_h as u64) as u32;
-        let row = dest_y * width;
-        for x in 0..dest_w {
-            let dest_x = origin_x + x;
-            if dest_x >= width {
-                break;
-            }
-            let src_x = ((x as u64 * cover.width as u64) / dest_w as u64) as u32;
-            buffer[(row + dest_x) as usize] = cover.pixels[(src_y * cover.width + src_x) as usize];
-        }
-    }
 }
 
 struct Tok {
@@ -2542,16 +2631,7 @@ fn paint_page(
             let raster = rasters
                 .entry((glyph.bold, glyph.italic, px_bits, glyph.ch))
                 .or_insert_with(|| {
-                    let (metrics, bitmap) = faces
-                        .pick(glyph.bold, glyph.italic)
-                        .rasterize(glyph.ch, line.px);
-                    Raster {
-                        xmin: metrics.xmin,
-                        ymin: metrics.ymin,
-                        width: metrics.width,
-                        height: metrics.height,
-                        bitmap,
-                    }
+                    Raster::new(faces.pick(glyph.bold, glyph.italic), glyph.ch, line.px)
                 });
             blit_glyph(
                 buffer,
@@ -2889,57 +2969,20 @@ fn load_font(path: &str) -> Font {
         .unwrap_or_else(|err| panic!("cannot use {path}: {err}"))
 }
 
-fn load_book() -> (Cover, String) {
-    let file = std::fs::File::open(BOOK).unwrap_or_else(|err| panic!("cannot open {BOOK}: {err}"));
-    let mut archive =
-        zip::ZipArchive::new(file).unwrap_or_else(|err| panic!("cannot read {BOOK}: {err}"));
-
-    let mut cover_bytes = Vec::new();
-    archive
-        .by_name("cover.jpg")
-        .unwrap_or_else(|err| panic!("no cover.jpg in {BOOK}: {err}"))
-        .read_to_end(&mut cover_bytes)
-        .unwrap_or_else(|err| panic!("cannot read cover.jpg: {err}"));
-    let image = image::load_from_memory(&cover_bytes)
-        .unwrap_or_else(|err| panic!("cover.jpg is not a readable image: {err}"))
-        .to_rgba8();
-    let (width, height) = image.dimensions();
-    let pixels = image
-        .pixels()
-        .map(|pixel| {
-            let [r, g, b, _] = pixel.0;
-            ((r as u32) << 16) | ((g as u32) << 8) | b as u32
-        })
-        .collect();
-
-    let mut word_bytes = Vec::new();
-    archive
-        .by_name("words.txt")
-        .unwrap_or_else(|err| panic!("no words.txt in {BOOK}: {err}"))
-        .read_to_end(&mut word_bytes)
-        .unwrap_or_else(|err| panic!("cannot read words.txt: {err}"));
-    let words =
-        String::from_utf8(word_bytes).unwrap_or_else(|err| panic!("words.txt is not utf-8: {err}"));
-
-    (
-        Cover {
-            width,
-            height,
-            pixels,
-        },
-        words,
-    )
+fn read_words(book: &Path) -> Result<String, Box<dyn Error>> {
+    let mut archive = zip::ZipArchive::new(File::open(book)?)?;
+    let mut words = String::new();
+    archive.by_name("words.txt")?.read_to_string(&mut words)?;
+    if words.trim().is_empty() {
+        return Err("there are no words in it".into());
+    }
+    Ok(words)
 }
 
 fn main() {
-    let (cover, words) = load_book();
     let event_loop = EventLoop::new().expect("the desktop has no event loop");
-    let mut app = App::new(cover, words);
-    let book = PathBuf::from(BOOK);
-    app.kept = keep::read_bookmark(&book, &app.words);
-    app.saved = app.kept;
-    let known = app.open_highlights(&keep::read_highlights(&book));
-    app.keeper = Some(keep::Keeper::new(book, &app.words, known));
+    let mut app = App::new(String::new());
+    app.wake = Some(event_loop.create_proxy());
     app.theme_file = keep::theme_file();
     if let Some(file) = &app.theme_file {
         app.theme = Theme::read(file);
@@ -3141,7 +3184,7 @@ Into the woods young Actaeon unleashed\n\n";
 
     #[test]
     fn opening_the_book_measures_two_pages() {
-        let (_cover, words) = load_book();
+        let words = long_book();
         let loaded = Loaded::new();
         let faces = loaded.faces();
         let marks = mark_paragraphs(&words);
@@ -3470,15 +3513,16 @@ Into the woods young Actaeon unleashed\n\n";
         book
     }
 
+    /// As long as a real book. NOX_BOOK=<file> tests with a real one instead.
+    fn long_book() -> String {
+        if let Some(book) = std::env::var_os("NOX_BOOK") {
+            return read_words(Path::new(&book)).unwrap();
+        }
+        small_book().repeat(7)
+    }
+
     fn app_with(words: String) -> App {
-        App::new(
-            Cover {
-                width: 1,
-                height: 1,
-                pixels: vec![0],
-            },
-            words,
-        )
+        App::new(words)
     }
 
     fn drawn(page: &Page) -> String {
@@ -3547,7 +3591,7 @@ Into the woods young Actaeon unleashed\n\n";
 
     #[test]
     fn the_whole_book_is_on_its_pages_once() {
-        let (_cover, words) = load_book();
+        let words = long_book();
         let loaded = Loaded::new();
         let faces = loaded.faces();
         let marks = mark_paragraphs(&words);
@@ -3688,10 +3732,10 @@ Into the woods young Actaeon unleashed\n\n";
     #[test]
     fn escape_goes_home_and_the_book_keeps_its_place() {
         let mut app = app_with(small_book());
-        app.go_home();
-        assert!(!app.reading, "escape on the shelf does nothing");
+        app.leave_book();
+        assert!(!app.reading, "escape at home does nothing");
 
-        app.open_book();
+        app.show_book();
         app.ensure_spread(500, 420, 1.0);
         let now = Instant::now();
         // Escape comes before three quick taps have finished turning.
@@ -3700,31 +3744,31 @@ Into the woods young Actaeon unleashed\n\n";
         }
         app.anchor = Some(app.place);
         app.focus = Some(app.place + 5);
-        app.go_home();
+        app.leave_book();
         assert!(!app.reading);
         assert!(app.selection().is_none());
         assert!(app.glide.is_none() && app.flow.is_none());
         assert_eq!((app.goal, app.shift), (0, 0.0));
         assert_eq!(page_number(&app), 3);
 
-        // A new theme and size on the shelf do not lose the page either.
+        // A new theme and size at home do not lose the page either.
         let reading = app.place;
         app.switch_theme();
-        app.open_book();
+        app.show_book();
         app.ensure_spread(640, 700, 1.0);
         let current = &app.spread.as_ref().unwrap().current;
         assert!(app.reading && current.start <= reading && reading < current.end);
 
         // Escape while an arrow is held stops there too.
         app.arrow(-1, ElementState::Pressed, true, now);
-        app.go_home();
+        app.leave_book();
         assert!(app.flow.is_none() && app.glide.is_none() && !app.reading);
     }
 
     #[test]
     fn a_place_is_saved_after_a_pause_and_on_the_way_out() {
         let mut app = app_with(small_book());
-        app.open_book();
+        app.show_book();
         app.ensure_spread(500, 420, 1.0);
         assert_eq!(app.save_after_pause(Instant::now()), None, "nothing moved yet");
 
@@ -3736,7 +3780,7 @@ Into the woods young Actaeon unleashed\n\n";
         assert_eq!(app.saved, app.place);
 
         app.commit_forward();
-        app.go_home();
+        app.leave_book();
         assert_eq!(app.saved, app.place);
         assert_eq!(app.save_after_pause(Instant::now()), None, "nothing left to save");
     }
@@ -3752,7 +3796,7 @@ Into the woods young Actaeon unleashed\n\n";
         let left = app.kept;
         let mut again = app_with(words);
         again.kept = left;
-        again.open_book();
+        again.show_book();
         again.ensure_spread(500, 420, 1.0);
         assert_eq!(again.place, left);
         assert_eq!(page_number(&again), 9);
@@ -3775,7 +3819,7 @@ Into the woods young Actaeon unleashed\n\n";
     #[test]
     fn the_whole_window_selects_like_the_page() {
         let mut app = app_with(small_book());
-        app.open_book();
+        app.show_book();
         app.ensure_spread(1400, 700, 1.0);
         app.commit_forward();
         let (page_x, page_y, page_w, _) = sheet_box(1400, 700, 1.0);
@@ -3823,9 +3867,9 @@ Into the woods young Actaeon unleashed\n\n";
         let now = Instant::now();
         app.stir(now);
         assert_eq!(app.rest_pointer(now + STILL), None);
-        assert!(!app.hidden, "the shelf keeps its pointer");
+        assert!(!app.hidden, "home keeps its pointer");
 
-        app.open_book();
+        app.show_book();
         app.ensure_spread(500, 420, 1.0);
         assert_eq!(app.rest_pointer(now), Some(now + STILL));
         app.rest_pointer(now + STILL);
@@ -3845,14 +3889,14 @@ Into the woods young Actaeon unleashed\n\n";
         app.rest_pointer(now + STILL * 9);
         assert!(app.hidden);
 
-        app.go_home();
+        app.leave_book();
         assert!(!app.hidden, "escape gives the pointer back");
     }
 
     #[test]
     fn h_highlights_the_selection_and_the_book_hears_of_it_once() {
         let mut app = app_with(small_book());
-        app.open_book();
+        app.show_book();
         app.ensure_spread(900, 700, 1.0);
         let now = Instant::now();
         app.press_h(now);
@@ -3893,7 +3937,7 @@ Into the woods young Actaeon unleashed\n\n";
     #[test]
     fn h_leaves_words_on_another_page_alone() {
         let mut app = app_with(small_book());
-        app.open_book();
+        app.show_book();
         app.ensure_spread(500, 420, 1.0);
         let from = app.words.find("word1x0x0").unwrap();
         (app.anchor, app.focus) = (Some(from), Some(from + 9));
@@ -3918,5 +3962,118 @@ Into the woods young Actaeon unleashed\n\n";
         assert_eq!(ink_at(&app.highlights, from), Some(0));
         assert_eq!(ink_at(&app.highlights, from + 4), Some(2));
         assert_eq!(app.highlights.len(), 2);
+    }
+
+    /// A folder with one book in it, gone when the test ends.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str, words: &str) -> Self {
+            use std::io::Write;
+            let folder =
+                std::env::temp_dir().join(format!("nox-open-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            let mut zip = zip::ZipWriter::new(File::create(folder.join("One.nox")).unwrap());
+            let plain = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("words.txt", plain).unwrap();
+            zip.write_all(words.as_bytes()).unwrap();
+            zip.finish().unwrap();
+            Self(folder)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_folder_opens_as_a_shelf_and_escape_goes_back_one_step() {
+        let folder = Folder::new("steps", &small_book());
+        let mut app = app_with(String::new());
+        app.open(&folder.0);
+        assert!(app.shelf.is_some() && !app.reading);
+        app.open(&folder.0.join("One.nox"));
+        assert!(app.reading);
+        app.step_back();
+        assert!(app.shelf.is_some() && !app.reading);
+        app.step_back();
+        assert!(app.shelf.is_none() && !app.reading);
+        app.step_back();
+
+        // Straight to a file, there is no shelf to go back to.
+        app.open(&folder.0.join("One.nox"));
+        assert!(app.reading);
+        app.step_back();
+        assert!(app.shelf.is_none() && !app.reading);
+    }
+
+    #[test]
+    fn each_book_keeps_its_own_place_and_highlights() {
+        let folders = [Folder::new("mine", &small_book()), Folder::new("other", "Other words.")];
+        let [one, two] = folders.each_ref().map(|folder| folder.0.join("One.nox"));
+        let mut app = app_with(String::new());
+        app.open(&one);
+        app.ensure_spread(500, 420, 1.0);
+        for _ in 0..3 {
+            app.commit_forward();
+        }
+        let start = app.place;
+        (app.anchor, app.focus) = (Some(start), Some(start + 9));
+        app.press_h(Instant::now());
+        let (kept, highlights) = (app.kept, app.highlights.clone());
+        assert!(kept > 0 && highlights.len() == 1);
+
+        // Straight from one book into another, and back again.
+        app.open(&two);
+        assert_eq!((app.words.as_str(), app.kept), ("Other words.", 0));
+        assert!(app.highlights.is_empty() && app.selection().is_none());
+        app.ensure_spread(500, 420, 1.0);
+        app.open(&one);
+        assert_eq!((app.kept, &app.highlights), (kept, &highlights));
+    }
+
+    #[test]
+    fn what_cannot_open_says_so_and_changes_nothing() {
+        let folder = Folder::new("notice", &small_book());
+        std::fs::write(folder.0.join("paper.pdf"), "%PDF").unwrap();
+        std::fs::create_dir(folder.0.join("empty")).unwrap();
+        let mut app = app_with(String::new());
+        app.open(&folder.0.join("One.nox"));
+        app.ensure_spread(500, 420, 1.0);
+        let words = app.words.clone();
+        for name in ["paper.pdf", "empty", "missing.nox"] {
+            app.open(&folder.0.join(name));
+            assert!(app.notice.as_ref().unwrap().contains(name));
+            app.step_back();
+            assert!(app.notice.is_none() && app.reading && app.words == words);
+        }
+    }
+
+    #[test]
+    fn a_choice_from_the_picker_opens_and_a_change_of_mind_does_not() {
+        let folder = Folder::new("picker", &small_book());
+        let mut app = app_with(String::new());
+        for (choice, opened) in [(None, false), (Some(folder.0.join("One.nox")), true)] {
+            let (sender, receiver) = channel();
+            app.picking = Some(receiver);
+            app.hear();
+            assert!(app.picking.is_some(), "it stopped waiting");
+            sender.send(Ok(choice)).unwrap();
+            app.hear();
+            assert!(app.picking.is_none());
+            assert_eq!(app.reading, opened);
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_empty_window_does_nothing() {
+        let mut app = app_with(String::new());
+        app.cursor = (480.0, 300.0);
+        app.press_left();
+        app.release_left();
+        assert!(!app.reading && app.selection().is_none());
     }
 }
