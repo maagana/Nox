@@ -15,6 +15,8 @@ mod keep;
 #[cfg_attr(windows, path = "picker_windows.rs")]
 mod picker;
 mod shelf;
+#[cfg(windows)]
+mod title_bar;
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -429,9 +431,21 @@ impl ApplicationHandler for App {
             .with_inner_size(LogicalSize::new(960.0, 600.0));
         #[cfg(not(windows))]
         let attributes = attributes.with_name("nox", "nox");
+        // Hidden until its title bar is ready, so it does not flash.
+        #[cfg(windows)]
+        let attributes = attributes
+            .with_theme(Some(title_bar::shade(self.theme)))
+            .with_visible(false);
         let window = event_loop
             .create_window(attributes)
             .expect("the desktop did not open a window");
+
+        #[cfg(windows)]
+        {
+            title_bar::clear(&window);
+            title_bar::paint(&window, self.theme);
+            window.set_visible(true);
+        }
 
         let window = Rc::new(window);
         let context = Context::new(window.clone()).expect("the window has no drawing surface");
@@ -1808,6 +1822,8 @@ impl App {
             keep::write_theme(file, self.theme.name());
         }
         if let Some(window) = &self.window {
+            #[cfg(windows)]
+            title_bar::paint(window, self.theme);
             window.request_redraw();
         }
     }

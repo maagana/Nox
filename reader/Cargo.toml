@@ -16,3 +16,4 @@ rustbus = "0.19.3"
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_UI_Controls"] }
