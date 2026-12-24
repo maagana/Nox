@@ -7,6 +7,9 @@
 // A drag across the words selects them. Ctrl+C copies that selection.
 // H highlights it. Each press is the next ink in a fixed order, and plain comes last.
 
+// Without this, Windows opens a console beside the window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod highlight;
 mod keep;
 #[cfg_attr(windows, path = "picker_windows.rs")]
@@ -38,13 +41,28 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+#[cfg(not(windows))]
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{CursorIcon, Window, WindowId};
 
-const ROMAN: &str = "/usr/share/fonts/noto/NotoSerif-Regular.ttf";
-const ITALIC: &str = "/usr/share/fonts/noto/NotoSerif-Italic.ttf";
-const BOLD: &str = "/usr/share/fonts/noto/NotoSerif-Bold.ttf";
-const BOLD_ITALIC: &str = "/usr/share/fonts/noto/NotoSerif-BoldItalic.ttf";
+#[cfg(not(windows))]
+mod fonts {
+    pub const ROMAN: &str = "/usr/share/fonts/noto/NotoSerif-Regular.ttf";
+    pub const ITALIC: &str = "/usr/share/fonts/noto/NotoSerif-Italic.ttf";
+    pub const BOLD: &str = "/usr/share/fonts/noto/NotoSerif-Bold.ttf";
+    pub const BOLD_ITALIC: &str = "/usr/share/fonts/noto/NotoSerif-BoldItalic.ttf";
+}
+
+/// Georgia comes with Windows. Noto Serif does not.
+#[cfg(windows)]
+mod fonts {
+    pub const ROMAN: &str = r"C:\Windows\Fonts\georgia.ttf";
+    pub const ITALIC: &str = r"C:\Windows\Fonts\georgiai.ttf";
+    pub const BOLD: &str = r"C:\Windows\Fonts\georgiab.ttf";
+    pub const BOLD_ITALIC: &str = r"C:\Windows\Fonts\georgiaz.ttf";
+}
+
+use fonts::{BOLD, BOLD_ITALIC, ITALIC, ROMAN};
 
 /// Where copied words go.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -406,13 +424,13 @@ impl ApplicationHandler for App {
             return;
         }
 
+        let attributes = Window::default_attributes()
+            .with_title("nox")
+            .with_inner_size(LogicalSize::new(960.0, 600.0));
+        #[cfg(not(windows))]
+        let attributes = attributes.with_name("nox", "nox");
         let window = event_loop
-            .create_window(
-                Window::default_attributes()
-                    .with_title("nox")
-                    .with_name("nox", "nox")
-                    .with_inner_size(LogicalSize::new(960.0, 600.0)),
-            )
+            .create_window(attributes)
             .expect("the desktop did not open a window");
 
         let window = Rc::new(window);
