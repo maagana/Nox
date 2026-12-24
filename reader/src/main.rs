@@ -1,5 +1,6 @@
 // One window, dark or light. Ctrl+/ switches. It always opens empty.
-// Ctrl+O opens a book, or a folder of books as a shelf of covers. A click on a cover
+// Ctrl+O opens a book, or a folder of books as a shelf of covers. On Windows the folder
+// is Ctrl+Shift+O. A click on a cover
 // opens that book, on a page the same color as the window around it.
 // The wheel and the arrow keys turn that page sideways.
 // Escape goes back one step. The book keeps its place, even after Nox closes.
@@ -8,6 +9,7 @@
 
 mod highlight;
 mod keep;
+#[cfg_attr(windows, path = "picker_windows.rs")]
 mod picker;
 mod shelf;
 
@@ -518,8 +520,9 @@ impl App {
     }
 
     /// Ctrl+O. The desktop's own window does the choosing, and this one stays as it is
-    /// until something is chosen.
-    fn pick(&mut self) {
+    /// until something is chosen. `folder` matters only where files and folders are
+    /// chosen apart.
+    fn pick(&mut self, folder: bool) {
         if self.picking.is_some() {
             return;
         }
@@ -529,7 +532,7 @@ impl App {
         let (sender, receiver) = channel();
         self.picking = Some(receiver);
         thread::spawn(move || {
-            let _ = sender.send(picker::ask().map_err(|err| err.to_string()));
+            let _ = sender.send(picker::ask(folder).map_err(|err| err.to_string()));
             let _ = wake.send_event(());
         });
     }
@@ -1740,7 +1743,7 @@ impl App {
             && matches!(&event.logical_key, Key::Character(text) if text.eq_ignore_ascii_case("o"))
         {
             if !event.repeat {
-                self.pick();
+                self.pick(self.mods.shift_key());
             }
             return;
         }

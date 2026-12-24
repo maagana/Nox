@@ -7,7 +7,12 @@ edition = "2024"
 arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"] }
 fontdue = { version = "0.9.5", default-features = false, features = ["std"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
-rustbus = "0.19.3"
 softbuffer = "0.4.8"
 winit = "0.30.13"
 zip = { version = "9.9.0", default-features = false }
+
+[target.'cfg(not(windows))'.dependencies]
+rustbus = "0.19.3"
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.15", default-features = false }
