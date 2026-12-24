@@ -9,7 +9,7 @@ use windows_sys::Win32::UI::Controls::{
     SetWindowThemeAttribute, WTA_NONCLIENT, WTA_OPTIONS, WTNCA_NODRAWCAPTION, WTNCA_NODRAWICON,
     WTNCA_NOSYSMENU,
 };
-use winit::platform::windows::{Color, WindowExtWindows};
+use winit::platform::windows::{BackdropType, Color, WindowExtWindows};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -26,6 +26,9 @@ pub fn shade(theme: Theme) -> winit::window::Theme {
 pub fn paint(window: &Window, theme: Theme) {
     let [_, r, g, b] = theme.paper().to_be_bytes();
     window.set_theme(Some(shade(theme)));
+    // At 100% scale Windows leaves a gray line and a gap above a colored bar. With a
+    // backdrop it does not, and the bar and the page cover the backdrop itself.
+    window.set_system_backdrop(BackdropType::MainWindow);
     window.set_title_background_color(Some(Color::from_rgb(r, g, b)));
 }
 
