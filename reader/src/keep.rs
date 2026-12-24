@@ -81,7 +81,8 @@ fn write_marks(book: &Path, marks: &Marks, words: u64) -> Fallible<()> {
         let _ = fs::remove_file(&copy);
         return written;
     }
-    // The swap itself is a change to the folder.
+    // The swap itself is a change to the folder. Windows cannot open one to sync it.
+    #[cfg(not(windows))]
     File::open(folder)?.sync_all()?;
     Ok(())
 }
@@ -226,11 +227,14 @@ fn keep(book: &Path, words: u64, mut known: Vec<String>, asked: &Receiver<Marks>
 
 /// The app's own folder for this user. Nothing here is needed to run.
 pub fn theme_file() -> Option<PathBuf> {
-    state_folder(
+    #[cfg(windows)]
+    let folder = state_folder(std::env::var_os("LOCALAPPDATA"), None);
+    #[cfg(not(windows))]
+    let folder = state_folder(
         std::env::var_os("XDG_STATE_HOME"),
         std::env::var_os("HOME"),
-    )
-    .map(|folder| folder.join("nox").join("theme"))
+    );
+    folder.map(|folder| folder.join("nox").join("theme"))
 }
 
 fn state_folder(state: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
@@ -358,6 +362,7 @@ mod tests {
         assert_eq!(read_bookmark(&book, words), 19);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn the_theme_goes_in_the_folder_the_system_sets_aside() {
         let path = |text: &str| Some(OsString::from(text));
@@ -366,6 +371,13 @@ mod tests {
         assert_eq!(folder(None, path("/h")), Some("/h/.local/state".into()));
         assert_eq!(folder(path("odd"), path("/h")), Some("/h/.local/state".into()));
         assert_eq!(folder(None, None), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_theme_goes_in_the_users_own_folder() {
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        assert_eq!(theme_file(), Some(local.join("nox").join("theme")));
     }
 
     #[test]
