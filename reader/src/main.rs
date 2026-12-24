@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 
 use crate::highlight::{Cycle, Highlight, ink_at, lay, shade};
 use crate::shelf::{Shelf, write_centered};
-use arboard::{Clipboard, LinuxClipboardKind, SetExtLinux};
+use arboard::Clipboard;
+#[cfg(not(windows))]
+use arboard::{LinuxClipboardKind, SetExtLinux};
 use fontdue::{Font, FontSettings};
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
@@ -43,6 +45,15 @@ const ROMAN: &str = "/usr/share/fonts/noto/NotoSerif-Regular.ttf";
 const ITALIC: &str = "/usr/share/fonts/noto/NotoSerif-Italic.ttf";
 const BOLD: &str = "/usr/share/fonts/noto/NotoSerif-Bold.ttf";
 const BOLD_ITALIC: &str = "/usr/share/fonts/noto/NotoSerif-BoldItalic.ttf";
+
+/// Where copied words go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Copied {
+    /// Selected words, for a middle click. Windows has no such place.
+    Selection,
+    /// Ctrl+C.
+    Clipboard,
+}
 
 /// One notch of the wheel on the shelf.
 const NOTCH: f64 = 80.0;
@@ -1707,7 +1718,7 @@ impl App {
         }
         self.selecting = false;
         // Middle-click paste reads the primary selection. Ctrl+C is separate.
-        self.publish(LinuxClipboardKind::Primary);
+        self.publish(Copied::Selection);
     }
 
     fn drag_selection(&mut self) {
@@ -1765,7 +1776,7 @@ impl App {
         let copy = ctrl
             && matches!(&event.logical_key, Key::Character(text) if text.eq_ignore_ascii_case("c"));
         if copy {
-            self.publish(LinuxClipboardKind::Clipboard);
+            self.publish(Copied::Clipboard);
             return;
         }
         self.arrow_page(event);
@@ -1901,7 +1912,11 @@ impl App {
         }
     }
 
-    fn publish(&mut self, kind: LinuxClipboardKind) {
+    fn publish(&mut self, to: Copied) {
+        // Selecting must not replace what was copied with Ctrl+C.
+        if cfg!(windows) && to == Copied::Selection {
+            return;
+        }
         let Some((lo, hi)) = self.selection() else {
             return;
         };
@@ -1917,7 +1932,14 @@ impl App {
         };
         // Owning the clipboard would freeze the window until the next copy.
         // The setter hands the text to a short-lived process and returns.
-        if let Err(err) = clipboard.set().clipboard(kind).text(text) {
+        #[cfg(not(windows))]
+        let setter = clipboard.set().clipboard(match to {
+            Copied::Selection => LinuxClipboardKind::Primary,
+            Copied::Clipboard => LinuxClipboardKind::Clipboard,
+        });
+        #[cfg(windows)]
+        let setter = clipboard.set();
+        if let Err(err) = setter.text(text) {
             eprintln!("clipboard: {err}");
         }
     }
