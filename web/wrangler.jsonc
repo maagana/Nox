@@ -1,0 +1,20 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "tapt",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  // tapt.so is the only public address. www is here so the Worker can redirect it.
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "tapt.so", "custom_domain": true },
+    { "pattern": "www.tapt.so", "custom_domain": true }
+  ],
+  "assets": {
+    "directory": "./out",
+    "binding": "ASSETS",
+    "not_found_handling": "404-page",
+    // Redirects have to run before a page is served. Built files skip the Worker.
+    "run_worker_first": ["/*", "!/_next/*"]
+  }
+}
