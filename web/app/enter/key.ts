@@ -8,9 +8,10 @@ import { WORDS } from "./words";
 
 const WORD_COUNT = 12;
 
-// The key's path comes from this address, which keeps it apart from any crypto wallet's key.
-// It is part of every key, so it can never change, even if the site moves.
-const ADDRESS = "https://tapt.so";
+// Says which of the words' many keys is the labyrinth's, and keeps it apart from any crypto
+// wallet's key. It is only a name, and leads nowhere. Another name makes another key from the
+// same words, so it can never change.
+const LABEL = "nox://labyrinth";
 
 export type Read = { words: string[] } | { problem: string };
 
@@ -55,7 +56,7 @@ export async function readWords(text: string): Promise<Read> {
 }
 
 export async function openLabyrinth(words: string[]): Promise<Labyrinth> {
-  const secret = await slip10(await bip39Seed(words), await slip13(ADDRESS));
+  const secret = await slip10(await bip39Seed(words), await slip13(LABEL));
 
   // Browsers only take a bare Ed25519 key inside this fixed wrapper (PKCS #8, RFC 8410).
   const wrapped = new Uint8Array([
