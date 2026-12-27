@@ -1,17 +1,20 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowLabel, softButton, solidButton } from "../arrow-button";
-import { newWords, openLabyrinth, readWords } from "./key";
+import { forget, keep, recall } from "./keep";
+import { type Labyrinth, newWords, openLabyrinth, readWords } from "./key";
+import { create, find } from "./server";
 
 type Question = { place: number; choices: string[] };
 
 type Screen =
+  | { at: "opening" }
   | { at: "door" }
   | { at: "words"; words: string[] }
   | { at: "check"; words: string[]; questions: Question[] }
   | { at: "import" }
-  | { at: "inside"; id: string };
+  | { at: "inside"; id: string; kept: boolean };
 
 const PLACES = Array.from({ length: 12 }, (_, i) => i);
 
@@ -22,21 +25,32 @@ const second = `${softButton} ${size}`;
 // Down the left column, then down the right. The words and the import boxes share it.
 const twelve = "grid h-full grid-flow-col grid-cols-2 grid-rows-6";
 
-// Walks someone from the door to an open labyrinth. Nothing is sent or saved yet, so
-// leaving the page forgets everything.
+// Walks someone from the door to an open labyrinth, or straight in if this browser remembers one.
 export default function Enter() {
-  const [screen, go] = useState<Screen>({ at: "door" });
+  const [screen, go] = useState<Screen>({ at: "opening" });
 
-  /** Opens the labyrinth, or says why it cannot. */
-  async function open(text: string): Promise<string> {
+  useEffect(() => {
+    void recall().then((labyrinth) =>
+      go(labyrinth ? { at: "inside", id: labyrinth.id, kept: true } : { at: "door" }),
+    );
+  }, []);
+
+  /** Asks the server for the labyrinth these words open and goes in, or says why it cannot. */
+  async function open(
+    text: string,
+    ask: (labyrinth: Labyrinth) => Promise<string>,
+  ): Promise<string> {
     const read = await readWords(text);
     if ("problem" in read) return read.problem;
+    let labyrinth: Labyrinth;
     try {
-      go({ at: "inside", id: (await openLabyrinth(read.words)).id });
-      return "";
+      labyrinth = await openLabyrinth(read.words);
     } catch {
       return "This browser cannot make the key. Try a newer one.";
     }
+    const problem = await ask(labyrinth);
+    if (!problem) go({ at: "inside", id: labyrinth.id, kept: await keep(labyrinth) });
+    return problem;
   }
 
   // Nothing in the flow can be selected, except what someone types.
@@ -44,6 +58,10 @@ export default function Enter() {
 
   function show() {
     switch (screen.at) {
+      // Only for a moment, so someone already inside does not see the door first.
+      case "opening":
+        return null;
+
       case "door":
         return (
           <div className="flex flex-col gap-8">
@@ -85,26 +103,37 @@ export default function Enter() {
             words={words}
             questions={questions}
             back={() => go({ at: "words", words })}
-            open={open}
+            open={(text) => open(text, create)}
           />
         );
       }
 
       case "import":
-        return <Import back={() => go({ at: "door" })} open={open} />;
+        return <Import back={() => go({ at: "door" })} open={(text) => open(text, find)} />;
 
       case "inside":
         return (
           <div className="flex flex-col gap-8">
             <Heading
               title="You are in"
-              line="Nothing is saved yet. Leaving forgets this labyrinth, and your words bring it back."
+              line={
+                screen.kept
+                  ? "This browser remembers you. After you leave, only your words let you back in."
+                  : "This browser cannot remember you, so you will need your words each time."
+              }
             />
             {/* The public half of the key, so it is fine to show. The same words always give the same one. */}
             <p className="rounded-lg bg-foreground/8 p-4 text-center font-mono text-[13px] break-all text-balance text-foreground/60">
               {screen.id}
             </p>
-            <button type="button" className={second} onClick={() => go({ at: "door" })}>
+            <button
+              type="button"
+              className={second}
+              onClick={async () => {
+                if (screen.kept) await forget();
+                go({ at: "door" });
+              }}
+            >
               <ArrowLabel>Leave</ArrowLabel>
             </button>
           </div>
@@ -296,14 +325,22 @@ function Step({
   action: string;
   ready?: boolean;
   problem?: string;
-  onAction: () => void;
+  onAction: () => void | Promise<void>;
   children: React.ReactNode;
 }) {
+  // Rests the button while the server answers, so one press asks once.
+  const [busy, setBusy] = useState(false);
+
   return (
     <form
-      onSubmit={(event) => {
+      onSubmit={async (event) => {
         event.preventDefault();
-        onAction();
+        setBusy(true);
+        try {
+          await onAction();
+        } finally {
+          setBusy(false);
+        }
       }}
     >
       <button
@@ -337,7 +374,7 @@ function Step({
       >
         {problem}
       </p>
-      <button type="submit" disabled={!ready} className={main}>
+      <button type="submit" disabled={!ready || busy} className={main}>
         <ArrowLabel>{action}</ArrowLabel>
       </button>
     </form>

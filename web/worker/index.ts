@@ -1,7 +1,9 @@
-// Runs in front of the site. It sends every visitor to one address, https://tapt.so,
-// and hands everything else to the files Next.js built.
+// Runs in front of the site. It sends every visitor to one address, https://tapt.so, answers
+// for the labyrinths, and hands everything else to the files Next.js built.
 
-type Env = { ASSETS: { fetch(request: Request): Promise<Response> } };
+import { type Database, labyrinth } from "./labyrinth";
+
+type Env = { ASSETS: { fetch(request: Request): Promise<Response> }; DB: Database };
 
 const HOME = "tapt.so";
 
@@ -16,6 +18,7 @@ const worker = {
       url.hostname = HOME;
       return Response.redirect(url.href, 301);
     }
+    if (url.pathname === "/api/labyrinth") return labyrinth(request, env.DB);
     return env.ASSETS.fetch(request);
   },
 };

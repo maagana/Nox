@@ -16,5 +16,9 @@
     "not_found_handling": "404-page",
     // Redirects have to run before a page is served. Built files skip the Worker.
     "run_worker_first": ["/*", "!/_next/*"]
-  }
+  },
+  // The list of labyrinths. The files in migrations/ make its tables.
+  "d1_databases": [
+    { "binding": "DB", "database_name": "nox", "database_id": "64d599f0-4b4a-4bab-8298-a4d27dccca66" }
+  ]
 }
