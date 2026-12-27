@@ -1,5 +1,5 @@
 // npm run dev: the pages from Next.js, and the Worker that answers for the labyrinths. The
-// Worker keeps its own list on this computer, in .wrangler/, so nothing here touches tapt.so.
+// Worker keeps its own list on this computer, in .wrangler/, so nothing here touches nox.tapt.so.
 
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
@@ -26,7 +26,7 @@ if (tables.status !== 0) {
 const running = [
   spawn(
     "wrangler",
-    // The host has to be this one, or the Worker sends every request to https://tapt.so.
+    // The host has to be this one, or the Worker sends every request to https://nox.tapt.so.
     ["dev", "--local", "--port", PORT, "--host", `localhost:${PORT}`]
       .concat("--compatibility-date", RULES, "--log-level", "warn")
       .concat("--show-interactive-dev-session=false"),

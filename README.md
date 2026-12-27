@@ -10,7 +10,7 @@ The repository has three parts, each built on its own:
 | --- | --- | --- |
 | [`src/`](src) | `nox-converter` | The `nox` command, which turns a text file into a `.nox` book |
 | [`reader/`](reader) | `reader` | The desktop app for Linux and Windows |
-| [`web/`](web) | `tapt` | The website at [tapt.so](https://tapt.so) |
+| [`web/`](web) | `tapt` | The website at [nox.tapt.so](https://nox.tapt.so) |
 
 Nox is at an early stage. The converter accepts only UTF-8 text, not PDF or EPUB. On the website you can create and open a labyrinth, a private space unlocked by twelve words, but there is nothing inside it yet.
 
@@ -115,7 +115,7 @@ npm ci
 npm run dev
 ```
 
-This serves the site at <http://localhost:3000>, with a local database that never touches tapt.so. `npm run lint` checks the code, and `npm run build` writes the static site to `web/out/`.
+This serves the site at <http://localhost:3000>, with a local database that never touches nox.tapt.so. `npm run lint` checks the code, and `npm run build` writes the static site to `web/out/`.
 
 A labyrinth's twelve words turn into a signing key in the browser, using BIP-39, SLIP-0010 and SLIP-0013. The words and the private key are never sent. The server stores only the public key and when the labyrinth was created. See [`key.ts`](web/app/enter/key.ts) and [`labyrinth.ts`](web/worker/labyrinth.ts).
 

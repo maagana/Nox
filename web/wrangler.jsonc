@@ -3,10 +3,11 @@
   "name": "tapt",
   "main": "worker/index.ts",
   "compatibility_date": "2026-12-01",
-  // tapt.so is the only public address. www is here so the Worker can redirect it.
+  // nox.tapt.so is the only public address. The others are here so the Worker can redirect them.
   "workers_dev": false,
   "preview_urls": false,
   "routes": [
+    { "pattern": "nox.tapt.so", "custom_domain": true },
     { "pattern": "tapt.so", "custom_domain": true },
     { "pattern": "www.tapt.so", "custom_domain": true }
   ],

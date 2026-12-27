@@ -14,7 +14,7 @@ const shared: NextConfig = {
 
 export default function config(phase: string): NextConfig {
   if (phase === PHASE_DEVELOPMENT_SERVER) {
-    // On tapt.so the Worker answers /api itself. Here it runs beside Next.js, started by
+    // On nox.tapt.so the Worker answers /api itself. Here it runs beside Next.js, started by
     // scripts/dev.mjs. Next.js refuses this next to output: "export", so that is only for builds.
     return {
       ...shared,
