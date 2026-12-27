@@ -20,5 +20,9 @@
   // The list of labyrinths. The files in migrations/ make its tables.
   "d1_databases": [
     { "binding": "DB", "database_name": "nox", "database_id": "64d599f0-4b4a-4bab-8298-a4d27dccca66" }
+  ],
+  // New labyrinths from one internet address in 60 seconds.
+  "ratelimits": [
+    { "name": "CREATING", "namespace_id": "1", "simple": { "limit": 5, "period": 60 } }
   ]
 }

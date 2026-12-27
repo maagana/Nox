@@ -10,6 +10,9 @@ export type Database = {
   };
 };
 
+/** Cloudflare's own counter. It is approximate, and each of their locations counts alone. */
+export type Limiter = { limit(options: { key: string }): Promise<{ success: boolean }> };
+
 // How far a request's time may be from ours. After that, a copied request is worthless.
 const FIVE_MINUTES = 5 * 60 * 1000;
 
@@ -17,7 +20,11 @@ const FIVE_MINUTES = 5 * 60 * 1000;
 // and a key can be written in only one way.
 const ID = /^[\w-]{42}[AEIMQUYcgkosw048]$/;
 
-export async function labyrinth(request: Request, db: Database): Promise<Response> {
+export async function labyrinth(
+  request: Request,
+  db: Database,
+  creating: Limiter,
+): Promise<Response> {
   if (request.method !== "PUT" && request.method !== "GET") {
     return no(405, "That cannot be done here.");
   }
@@ -31,6 +38,8 @@ export async function labyrinth(request: Request, db: Database): Promise<Respons
   }
 
   if (request.method === "PUT") {
+    const { success } = await creating.limit({ key: network(request) });
+    if (!success) return no(429, "Too many new labyrinths. Wait a minute and try again.");
     // Creating it twice is fine, so a lost answer can simply be tried again.
     await db
       .prepare("INSERT INTO labyrinths (id, created) VALUES (?, ?) ON CONFLICT DO NOTHING")
@@ -52,6 +61,17 @@ async function signed(request: Request, id: string, time: string, signature: str
     // Not a key or not a signature at all.
     return false;
   }
+}
+
+/** Where a request came from, only to count it. Nothing stores this. A home with IPv6 has a whole
+ *  block of addresses, so all of them count as one: the first four of the eight groups. */
+function network(request: Request): string {
+  const address = request.headers.get("cf-connecting-ip") ?? "";
+  if (!address.includes(":")) return address;
+  // "::" stands for as many zero groups as are missing.
+  const [start, end] = address.split("::").map((part) => part.split(":").filter(Boolean));
+  const zeros = end ? Array(8 - start.length - end.length).fill("0") : [];
+  return [...start, ...zeros, ...(end ?? [])].slice(0, 4).join(":");
 }
 
 function bytes(base64: string): Uint8Array<ArrayBuffer> {
