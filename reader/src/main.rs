@@ -1,15 +1,22 @@
 // One window, dark or light. Ctrl+/ switches. It always opens empty.
-// Ctrl+O opens a book, or a folder of books as a shelf of covers. A click on a cover
+// Ctrl+O opens a book, or a folder of books as a shelf of covers. On Windows the folder
+// is Ctrl+Shift+O. A click on a cover
 // opens that book, on a page the same color as the window around it.
 // The wheel and the arrow keys turn that page sideways.
 // Escape goes back one step. The book keeps its place, even after Nox closes.
 // A drag across the words selects them. Ctrl+C copies that selection.
 // H highlights it. Each press is the next ink in a fixed order, and plain comes last.
 
+// Without this, Windows opens a console beside the window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod highlight;
 mod keep;
+#[cfg_attr(windows, path = "picker_windows.rs")]
 mod picker;
 mod shelf;
+#[cfg(windows)]
+mod title_bar;
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -24,7 +31,9 @@ use std::time::{Duration, Instant};
 
 use crate::highlight::{Cycle, Highlight, ink_at, lay, shade};
 use crate::shelf::{Shelf, write_centered};
-use arboard::{Clipboard, LinuxClipboardKind, SetExtLinux};
+use arboard::Clipboard;
+#[cfg(not(windows))]
+use arboard::{LinuxClipboardKind, SetExtLinux};
 use fontdue::{Font, FontSettings};
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
@@ -34,13 +43,37 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+#[cfg(not(windows))]
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{CursorIcon, Window, WindowId};
 
-const ROMAN: &str = "/usr/share/fonts/noto/NotoSerif-Regular.ttf";
-const ITALIC: &str = "/usr/share/fonts/noto/NotoSerif-Italic.ttf";
-const BOLD: &str = "/usr/share/fonts/noto/NotoSerif-Bold.ttf";
-const BOLD_ITALIC: &str = "/usr/share/fonts/noto/NotoSerif-BoldItalic.ttf";
+#[cfg(not(windows))]
+mod fonts {
+    pub const ROMAN: &str = "/usr/share/fonts/noto/NotoSerif-Regular.ttf";
+    pub const ITALIC: &str = "/usr/share/fonts/noto/NotoSerif-Italic.ttf";
+    pub const BOLD: &str = "/usr/share/fonts/noto/NotoSerif-Bold.ttf";
+    pub const BOLD_ITALIC: &str = "/usr/share/fonts/noto/NotoSerif-BoldItalic.ttf";
+}
+
+/// Georgia comes with Windows. Noto Serif does not.
+#[cfg(windows)]
+mod fonts {
+    pub const ROMAN: &str = r"C:\Windows\Fonts\georgia.ttf";
+    pub const ITALIC: &str = r"C:\Windows\Fonts\georgiai.ttf";
+    pub const BOLD: &str = r"C:\Windows\Fonts\georgiab.ttf";
+    pub const BOLD_ITALIC: &str = r"C:\Windows\Fonts\georgiaz.ttf";
+}
+
+use fonts::{BOLD, BOLD_ITALIC, ITALIC, ROMAN};
+
+/// Where copied words go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Copied {
+    /// Selected words, for a middle click. Windows has no such place.
+    Selection,
+    /// Ctrl+C.
+    Clipboard,
+}
 
 /// One notch of the wheel on the shelf.
 const NOTCH: f64 = 80.0;
@@ -393,14 +426,26 @@ impl ApplicationHandler for App {
             return;
         }
 
+        let attributes = Window::default_attributes()
+            .with_title("nox")
+            .with_inner_size(LogicalSize::new(960.0, 600.0));
+        #[cfg(not(windows))]
+        let attributes = attributes.with_name("nox", "nox");
+        // Hidden until its title bar is ready, so it does not flash.
+        #[cfg(windows)]
+        let attributes = attributes
+            .with_theme(Some(title_bar::shade(self.theme)))
+            .with_visible(false);
         let window = event_loop
-            .create_window(
-                Window::default_attributes()
-                    .with_title("nox")
-                    .with_name("nox", "nox")
-                    .with_inner_size(LogicalSize::new(960.0, 600.0)),
-            )
+            .create_window(attributes)
             .expect("the desktop did not open a window");
+
+        #[cfg(windows)]
+        {
+            title_bar::clear(&window);
+            title_bar::paint(&window, self.theme);
+            window.set_visible(true);
+        }
 
         let window = Rc::new(window);
         let context = Context::new(window.clone()).expect("the window has no drawing surface");
@@ -518,8 +563,9 @@ impl App {
     }
 
     /// Ctrl+O. The desktop's own window does the choosing, and this one stays as it is
-    /// until something is chosen.
-    fn pick(&mut self) {
+    /// until something is chosen. `folder` matters only where files and folders are
+    /// chosen apart.
+    fn pick(&mut self, folder: bool) {
         if self.picking.is_some() {
             return;
         }
@@ -529,7 +575,7 @@ impl App {
         let (sender, receiver) = channel();
         self.picking = Some(receiver);
         thread::spawn(move || {
-            let _ = sender.send(picker::ask().map_err(|err| err.to_string()));
+            let _ = sender.send(picker::ask(folder).map_err(|err| err.to_string()));
             let _ = wake.send_event(());
         });
     }
@@ -1704,7 +1750,7 @@ impl App {
         }
         self.selecting = false;
         // Middle-click paste reads the primary selection. Ctrl+C is separate.
-        self.publish(LinuxClipboardKind::Primary);
+        self.publish(Copied::Selection);
     }
 
     fn drag_selection(&mut self) {
@@ -1740,7 +1786,7 @@ impl App {
             && matches!(&event.logical_key, Key::Character(text) if text.eq_ignore_ascii_case("o"))
         {
             if !event.repeat {
-                self.pick();
+                self.pick(self.mods.shift_key());
             }
             return;
         }
@@ -1762,7 +1808,7 @@ impl App {
         let copy = ctrl
             && matches!(&event.logical_key, Key::Character(text) if text.eq_ignore_ascii_case("c"));
         if copy {
-            self.publish(LinuxClipboardKind::Clipboard);
+            self.publish(Copied::Clipboard);
             return;
         }
         self.arrow_page(event);
@@ -1776,6 +1822,8 @@ impl App {
             keep::write_theme(file, self.theme.name());
         }
         if let Some(window) = &self.window {
+            #[cfg(windows)]
+            title_bar::paint(window, self.theme);
             window.request_redraw();
         }
     }
@@ -1898,7 +1946,11 @@ impl App {
         }
     }
 
-    fn publish(&mut self, kind: LinuxClipboardKind) {
+    fn publish(&mut self, to: Copied) {
+        // Selecting must not replace what was copied with Ctrl+C.
+        if cfg!(windows) && to == Copied::Selection {
+            return;
+        }
         let Some((lo, hi)) = self.selection() else {
             return;
         };
@@ -1914,7 +1966,14 @@ impl App {
         };
         // Owning the clipboard would freeze the window until the next copy.
         // The setter hands the text to a short-lived process and returns.
-        if let Err(err) = clipboard.set().clipboard(kind).text(text) {
+        #[cfg(not(windows))]
+        let setter = clipboard.set().clipboard(match to {
+            Copied::Selection => LinuxClipboardKind::Primary,
+            Copied::Clipboard => LinuxClipboardKind::Clipboard,
+        });
+        #[cfg(windows)]
+        let setter = clipboard.set();
+        if let Err(err) = setter.text(text) {
             eprintln!("clipboard: {err}");
         }
     }

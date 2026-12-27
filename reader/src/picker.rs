@@ -18,7 +18,8 @@ type Fallible<T> = Result<T, Box<dyn Error>>;
 
 /// Waits until something is chosen, so this belongs on its own thread. None when the
 /// reader changed their mind.
-pub fn ask() -> Fallible<Option<PathBuf>> {
+/// The portal has one window for everything, so `_folder` changes nothing here.
+pub fn ask(_folder: bool) -> Fallible<Option<PathBuf>> {
     let mut bus = RpcConn::session_conn(Timeout::Infinite)?;
     send(
         &mut bus,
