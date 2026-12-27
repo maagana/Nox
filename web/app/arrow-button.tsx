@@ -7,7 +7,7 @@ const shape = `group flex cursor-pointer items-center justify-center rounded-lg 
 
 /** One of these goes on the link or button itself. The caller adds height and side padding. */
 export const solidButton = `${shape} bg-foreground text-background`;
-export const outlineButton = `${shape} border border-foreground/20 text-foreground`;
+export const softButton = `${shape} bg-foreground/8 text-foreground hover:bg-foreground/12`;
 
 /** Goes inside it. */
 export function ArrowLabel({ children }: { children: React.ReactNode }) {

@@ -11,7 +11,7 @@ export default function EnterPage() {
     // At least as tall as the window, and taller only if the window is too short to hold it.
     <div className="flex min-h-dvh flex-col">
       <Nav />
-      <main className="flex flex-1 items-center justify-center px-6 py-16">
+      <main className="flex flex-1 items-center justify-center px-6 py-8">
         <Enter />
       </main>
     </div>
