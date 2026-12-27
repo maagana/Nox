@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ArrowLabel, softButton, solidButton } from "../arrow-button";
+import Nav from "../nav";
 import { forget, keep, recall } from "./keep";
 import { type Labyrinth, newWords, openLabyrinth, readWords } from "./key";
 import { create, find } from "./server";
@@ -14,7 +15,7 @@ type Screen =
   | { at: "words"; words: string[] }
   | { at: "check"; words: string[]; questions: Question[] }
   | { at: "import" }
-  | { at: "inside"; id: string; kept: boolean };
+  | { at: "inside"; kept: boolean };
 
 const PLACES = Array.from({ length: 12 }, (_, i) => i);
 
@@ -31,7 +32,7 @@ export default function Enter() {
 
   useEffect(() => {
     void recall().then((labyrinth) =>
-      go(labyrinth ? { at: "inside", id: labyrinth.id, kept: true } : { at: "door" }),
+      go(labyrinth ? { at: "inside", kept: true } : { at: "door" }),
     );
   }, []);
 
@@ -49,12 +50,39 @@ export default function Enter() {
       return "This browser cannot make the key. Try a newer one.";
     }
     const problem = await ask(labyrinth);
-    if (!problem) go({ at: "inside", id: labyrinth.id, kept: await keep(labyrinth) });
+    if (!problem) go({ at: "inside", kept: await keep(labyrinth) });
     return problem;
   }
 
+  if (screen.at === "inside") {
+    const { kept } = screen;
+    return (
+      <Page
+        corner={
+          <button
+            type="button"
+            className={`${softButton} h-11 px-3.5 sm:h-9`}
+            onClick={async () => {
+              if (kept) await forget();
+              go({ at: "door" });
+            }}
+          >
+            <ArrowLabel>Leave</ArrowLabel>
+          </button>
+        }
+      >
+        {/* Empty until the shelf stands here. */}
+        <h1 className="sr-only">Your labyrinth</h1>
+      </Page>
+    );
+  }
+
   // Nothing in the flow can be selected, except what someone types.
-  return <div className="w-full max-w-sm select-none">{show()}</div>;
+  return (
+    <Page>
+      <div className="w-full max-w-sm select-none">{show()}</div>
+    </Page>
+  );
 
   function show() {
     switch (screen.at) {
@@ -110,36 +138,19 @@ export default function Enter() {
 
       case "import":
         return <Import back={() => go({ at: "door" })} open={(text) => open(text, find)} />;
-
-      case "inside":
-        return (
-          <div className="flex flex-col gap-8">
-            <Heading
-              title="You are in"
-              line={
-                screen.kept
-                  ? "This browser remembers you. After you leave, only your words let you back in."
-                  : "This browser cannot remember you, so you will need your words each time."
-              }
-            />
-            {/* The public half of the key, so it is fine to show. The same words always give the same one. */}
-            <p className="rounded-lg bg-foreground/8 p-4 text-center font-mono text-[13px] break-all text-balance text-foreground/60">
-              {screen.id}
-            </p>
-            <button
-              type="button"
-              className={second}
-              onClick={async () => {
-                if (screen.kept) await forget();
-                go({ at: "door" });
-              }}
-            >
-              <ArrowLabel>Leave</ArrowLabel>
-            </button>
-          </div>
-        );
     }
   }
+}
+
+/** The bar, with whatever belongs in its right corner, and the page under it. */
+function Page({ corner, children }: { corner?: React.ReactNode; children: React.ReactNode }) {
+  return (
+    // At least as tall as the window, and taller only if the window is too short to hold it.
+    <div className="flex min-h-dvh flex-col">
+      <Nav>{corner}</Nav>
+      <main className="flex flex-1 items-center justify-center px-6 py-8">{children}</main>
+    </div>
+  );
 }
 
 /** Three of the words, each picked out of three choices. */
