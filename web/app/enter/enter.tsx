@@ -8,7 +8,6 @@ type Question = { place: number; choices: string[] };
 
 type Screen =
   | { at: "door" }
-  | { at: "warning"; words: string[] }
   | { at: "words"; words: string[] }
   | { at: "check"; words: string[]; questions: Question[] }
   | { at: "import" }
@@ -53,7 +52,7 @@ export default function Enter() {
               <button
                 type="button"
                 className={main}
-                onClick={async () => go({ at: "warning", words: await newWords() })}
+                onClick={async () => go({ at: "words", words: await newWords() })}
               >
                 <ArrowLabel>Create new labyrinth</ArrowLabel>
               </button>
@@ -64,28 +63,13 @@ export default function Enter() {
           </div>
         );
 
-      case "warning": {
-        const { words } = screen;
-        return (
-          <Step
-            title="Twelve words are the key"
-            line="Anyone who has them can enter. If you lose them, nobody can replace them."
-            back={() => go({ at: "door" })}
-            action="Show the words"
-            onAction={() => go({ at: "words", words })}
-          >
-            <WordCard />
-          </Step>
-        );
-      }
-
       case "words": {
         const { words } = screen;
         return (
           <Step
             title="Your twelve words"
-            line="Write them down with their numbers, and keep them somewhere safe."
-            back={() => go({ at: "warning", words })}
+            line="Write them down. Anyone with them can enter, and nobody can replace them."
+            back={() => go({ at: "door" })}
             action="I wrote them down"
             onAction={() => go({ at: "check", words, questions: threeQuestions(words) })}
           >
@@ -280,24 +264,15 @@ function Import({ back, open }: { back: () => void; open: (text: string) => Prom
   );
 }
 
-/** The twelve words, or the same card with them covered. */
-function WordCard({ words }: { words?: string[] }) {
+function WordCard({ words }: { words: string[] }) {
   return (
-    <ol
-      aria-hidden={!words}
-      className={`${twelve} gap-x-4 rounded-lg bg-foreground/8 px-3 py-4 sm:gap-x-6 sm:px-6`}
-    >
+    <ol className={`${twelve} gap-x-4 rounded-lg bg-foreground/8 px-3 py-4 sm:gap-x-6 sm:px-6`}>
       {PLACES.map((place) => (
         <li key={place} className="flex items-center gap-2 text-base sm:gap-3">
           <span className="w-5 shrink-0 text-right text-foreground/60 tabular-nums">
             {place + 1}
           </span>
-          {words ? (
-            <span className="font-semibold">{words[place]}</span>
-          ) : (
-            // All one width, so they say nothing about the words.
-            <span className="h-2.5 w-16 rounded-full bg-foreground/15" />
-          )}
+          <span className="font-semibold">{words[place]}</span>
         </li>
       ))}
     </ol>
