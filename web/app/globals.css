@@ -1,8 +1,36 @@
 @import "tailwindcss";
 
+/* Named colors that follow the theme: bg-foreground, text-background and so on. */
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-product-sans);
+}
+
+@theme {
+  /* The player's button spring (stiffness 600, damping 28), drawn as a curve. Made for 400ms. */
+  --ease-spring: linear(0, 0.098, 0.317, 0.565, 0.785, 0.949, 1.052, 1.102, 1.112, 1.097, 1.071, 1.044, 1.02, 1.003, 0.993, 0.988, 0.988, 0.99, 0.993, 0.996, 1);
+}
+
+/* color-scheme tells the browser to draw its own parts, like scrollbars, to match. */
 :root {
-  /* Tells the browser to draw its own parts, like scrollbars, dark too. */
+  --background: #000;
+  --foreground: #fff;
   color-scheme: dark;
-  background: #000;
-  color: #fff;
+  background: var(--background);
+  color: var(--foreground);
+  /* No rubber-band pull past the edge of the page. */
+  overscroll-behavior: none;
+}
+
+:root[data-theme="light"] {
+  --background: #fff;
+  --foreground: #000;
+  color-scheme: light;
+}
+
+/* Quiet neutral text selection instead of the browser's blue. */
+::selection {
+  background: color-mix(in srgb, var(--foreground) 12%, transparent);
+  color: inherit;
 }
