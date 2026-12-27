@@ -32,7 +32,7 @@ export default function Enter() {
     const read = await readWords(text);
     if ("problem" in read) return read.problem;
     try {
-      go({ at: "inside", id: (await openLabyrinth(read.secret)).id });
+      go({ at: "inside", id: (await openLabyrinth(read.words)).id });
       return "";
     } catch {
       return "This browser cannot make the key. Try a newer one.";
