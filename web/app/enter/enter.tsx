@@ -306,7 +306,7 @@ function Import({ back, open }: { back: () => void; open: (text: string) => Prom
 
 function WordCard({ words }: { words: string[] }) {
   return (
-    <ol className={`${twelve} gap-x-4 rounded-lg bg-foreground/8 px-3 py-4 sm:gap-x-6 sm:px-6`}>
+    <ol className={`${twelve} gap-x-3 rounded-lg bg-foreground/8 px-3 py-4 sm:gap-x-6 sm:px-6`}>
       {PLACES.map((place) => (
         <li key={place} className="flex items-center gap-2 text-base sm:gap-3">
           <span className="w-5 shrink-0 text-right text-foreground/60 tabular-nums">

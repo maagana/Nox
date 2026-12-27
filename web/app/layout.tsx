@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { productSans } from "./fonts";
+import { googleSans } from "./fonts";
 import ThemeKey from "./theme-key";
 import "./globals.css";
 
@@ -17,7 +17,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
     <html
       lang="en"
       data-theme="dark"
-      className={`${productSans.variable} antialiased`}
+      className={`${googleSans.variable} antialiased`}
       suppressHydrationWarning
     >
       <head>

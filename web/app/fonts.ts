@@ -1,11 +1,12 @@
-import localFont from "next/font/local";
+import { Google_Sans } from "next/font/google";
 
-// The face the player and the other tools use. Its bold file is used as weight 600.
-export const productSans = localFont({
-  src: [
-    { path: "./fonts/ProductSansRegular.ttf", weight: "400", style: "normal" },
-    { path: "./fonts/ProductSansBold.ttf", weight: "600", style: "normal" },
-  ],
-  variable: "--font-product-sans",
+// Next.js fetches the font once, when it builds, and tapt.so serves it. No visitor's browser
+// asks Google for anything.
+export const googleSans = Google_Sans({
+  weight: ["400", "700"],
+  subsets: ["latin"],
+  variable: "--font-google-sans",
   display: "swap",
+  // Next.js has no measurements for this font to shape a stand-in with.
+  adjustFontFallback: false,
 });
