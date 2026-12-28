@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ArrowLabel, softButton, solidButton } from "./arrow-button";
+import Empty from "./empty";
 import { keep, recall } from "./keep";
 import { type Labyrinth, newWords, openLabyrinth, readWords } from "./key";
 import { Heading, Page } from "./page-parts";
@@ -59,8 +60,9 @@ export default function Enter() {
   if (screen.at === "inside") {
     return (
       <Page>
-        {/* Empty until the shelf stands here. */}
         <h1 className="sr-only">Your labyrinth</h1>
+        {/* Always empty, until the shelf stands here. */}
+        <Empty />
       </Page>
     );
   }
