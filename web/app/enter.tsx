@@ -2,9 +2,9 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ArrowLabel, softButton, solidButton } from "./arrow-button";
-import { keep, recall } from "./keep";
+import { forget, keep, recall } from "./keep";
 import { type Labyrinth, newWords, openLabyrinth, readWords } from "./key";
-import { Heading, Page } from "./page-parts";
+import { Corner, Heading, Page } from "./page-parts";
 import { create, find } from "./server";
 
 type Question = { place: number; choices: string[] };
@@ -37,6 +37,25 @@ export default function Enter({ children }: { children: React.ReactNode }) {
     );
   }, []);
 
+  // Ctrl+Q leaves the labyrinth from anywhere in it. This browser forgets it, so only the twelve
+  // words lead back in.
+  const inside = screen.at === "inside";
+  useEffect(() => {
+    if (!inside) return;
+    async function onKeyDown(event: KeyboardEvent) {
+      if (!event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return;
+      if (event.key.toLowerCase() !== "q") return;
+      event.preventDefault();
+      // Storage can be blocked. Then nothing was kept, and there is nothing to forget.
+      await forget().catch(() => {});
+      // The open book is noted here, and must not greet whoever enters next.
+      history.replaceState(null, "");
+      go({ at: "door" });
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [inside]);
+
   /** Asks the server for the labyrinth these words open and goes in, or says why it cannot. */
   async function open(
     text: string,
@@ -62,6 +81,7 @@ export default function Enter({ children }: { children: React.ReactNode }) {
   // Nothing in the flow can be selected, except what someone types.
   return (
     <Page>
+      {screen.at === "door" && <Corner href="/download">Download</Corner>}
       <div className="w-full max-w-sm select-none">{show()}</div>
     </Page>
   );
