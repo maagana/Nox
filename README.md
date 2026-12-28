@@ -107,7 +107,7 @@ cargo test --manifest-path reader/Cargo.toml
 
 `opening_the_book_measures_two_pages` has a time limit and can fail on a busy computer. Run it alone before treating a failure as real.
 
-The website needs [Node.js](https://nodejs.org) 20.9 or later and [Wrangler](https://developers.cloudflare.com/workers/wrangler/) installed globally:
+The website needs [Node.js](https://nodejs.org) 22.19 or later. `npm ci` installs the rest, including [Wrangler](https://developers.cloudflare.com/workers/wrangler/), which runs the labyrinth server:
 
 ```sh
 cd web
