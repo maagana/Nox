@@ -4,7 +4,7 @@ import ThemeKey from "./theme-key";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "tapt",
+  title: "Nox",
 };
 
 // Runs before the first paint, so a saved light theme never flashes dark.
