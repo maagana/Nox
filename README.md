@@ -12,7 +12,7 @@ The repository has three parts, each built on its own:
 | [`reader/`](reader) | `reader` | The desktop app for Linux and Windows |
 | [`web/`](web) | `tapt` | The website at [nox.tapt.so](https://nox.tapt.so) |
 
-Nox is at an early stage. It takes PDF and EPUB files, and nothing else for now. The converter behind them is still being built, and the `nox` command only reads UTF-8 text. On the website you can create and open a labyrinth, a private space unlocked by twelve words, but there is nothing inside it yet.
+Nox is at an early stage. It takes PDF and EPUB files, and nothing else for now. The converter behind them is still being built, and the `nox` command only reads UTF-8 text. On the website you can create and open a labyrinth, a private space unlocked by twelve words, and for now every labyrinth's shelf holds the same two books, to try the reader.
 
 ## Table of Contents
 

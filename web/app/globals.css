@@ -7,7 +7,13 @@
   --font-sans: var(--font-google-sans);
 }
 
+/* For what differs in the light theme beyond the two colors. */
+@custom-variant light (:root[data-theme="light"] &);
+
 @theme {
+  /* What books are set in, on the shelf and on the page. */
+  --font-book: Georgia, "Noto Serif", serif;
+
   /* Fades in, stays long enough to read, and fades out. */
   --animate-notice: notice 5s ease-out both;
   @keyframes notice {

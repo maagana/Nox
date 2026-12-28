@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 import { cycleAt, cycleOn, type Cycle, type Highlight, INKS, press } from "./ink";
 import { Places } from "./place";
 import { Turner } from "./turn";
+import "./reader.css";
 
 /** How long the mouse lies still before the pointer leaves the page. */
 const STILL = 3000;
@@ -11,15 +12,15 @@ const STILL = 3000;
 const QUIET = 120;
 
 // Only for this trial. A real book will carry its own marks, as a .nox file does.
-const SAVED = "reader-trial";
+const savedAs = (id: string) => `reader-trial:${id}`;
 
-/** Turns whatever is inside it into pages. The words arrive already in the page's HTML, so this
- *  only moves them, and React never draws the book again. */
-export default function Reader({ children }: { children: React.ReactNode }) {
+/** Turns whatever is inside it into pages. The words arrive already built, so this only
+ *  moves them, and React never draws the book again. */
+export default function Reader({ id, children }: { id: string; children: React.ReactNode }) {
   const windowRef = useRef<HTMLElement>(null);
   const flowRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => openBook(windowRef.current!, flowRef.current!), []);
+  useEffect(() => openBook(id, windowRef.current!, flowRef.current!), [id]);
 
   return (
     // Clipped rather than hidden, because a browser can still scroll something hidden.
@@ -34,16 +35,16 @@ export default function Reader({ children }: { children: React.ReactNode }) {
   );
 }
 
-function openBook(page: HTMLElement, flow: HTMLElement): () => void {
+function openBook(id: string, page: HTMLElement, flow: HTMLElement): () => void {
   const places = new Places(flow);
-  const saved = recall();
+  const saved = recall(id);
   let place = saved.place;
   let highlights = saved.highlights;
   let step = 0;
   let last = 0;
   let cycle: Cycle | undefined;
 
-  const save = () => localStorage.setItem(SAVED, JSON.stringify({ place, highlights }));
+  const save = () => localStorage.setItem(savedAs(id), JSON.stringify({ place, highlights }));
 
   const turner = new Turner(
     () => last,
@@ -190,9 +191,9 @@ function isNotch(event: WheelEvent): boolean {
   return event.deltaMode !== 0 || (moved !== 0 && moved % 120 === 0);
 }
 
-function recall(): { place: number; highlights: Highlight[] } {
+function recall(id: string): { place: number; highlights: Highlight[] } {
   try {
-    return { place: 0, highlights: [], ...JSON.parse(localStorage.getItem(SAVED) ?? "{}") };
+    return { place: 0, highlights: [], ...JSON.parse(localStorage.getItem(savedAs(id)) ?? "{}") };
   } catch {
     return { place: 0, highlights: [] };
   }

@@ -1,12 +1,21 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { Book } from "../shelf";
 import { type Block, blocks, type Role } from "./book";
-import "./reader.css";
-import Reader from "./reader";
 
-// A trial of the reader on its own, with one book built in: Alice's Adventures in Wonderland,
-// which is in the public domain. It is read when the site is built, so no visitor waits for it.
-const WORDS = readFileSync(join(process.cwd(), "app/reader/alice.txt"), "utf8");
+// What stands in every labyrinth until the converter can bring in real books: Alice, which is in the
+// public domain, and a short story written to test Nox. Both are read when the site is built.
+const FILES = [
+  { id: "alice", title: "Alice’s Adventures in Wonderland" },
+  { id: "lamp", title: "The Lamp at Harrow Point" },
+];
+
+export const books: Book[] = FILES.map(({ id, title }) => ({ id, title, words: set(read(id)) }));
+
+function read(id: string): string {
+  // Git on Windows may write the file with its own line endings.
+  return readFileSync(join(process.cwd(), `app/reader/${id}.txt`), "utf8").replaceAll("\r\n", "\n");
+}
 
 // The first line of a chapter's body hangs off nothing, so only later paragraphs are indented.
 const looks: Record<Role, string> = {
@@ -18,14 +27,9 @@ const looks: Record<Role, string> = {
   body: "indent-[1.5em] text-pretty",
 };
 
-export default function ReaderPage() {
-  return (
-    <Reader>
-      {blocks(WORDS).map((block, i) => (
-        <Paragraph key={i} {...block} />
-      ))}
-    </Reader>
-  );
+/** Sets a book's words as paragraphs, for the reader to turn into pages. */
+function set(words: string): React.ReactNode {
+  return blocks(words).map((block, i) => <Paragraph key={i} {...block} />);
 }
 
 function Paragraph({ role, parts }: Block) {

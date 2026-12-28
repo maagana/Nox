@@ -2,7 +2,6 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ArrowLabel, softButton, solidButton } from "./arrow-button";
-import Empty from "./empty";
 import { keep, recall } from "./keep";
 import { type Labyrinth, newWords, openLabyrinth, readWords } from "./key";
 import { Heading, Page } from "./page-parts";
@@ -28,7 +27,8 @@ const second = `${softButton} ${size}`;
 const twelve = "grid h-full grid-flow-col grid-cols-2 grid-rows-6";
 
 // Walks someone from the door to an open labyrinth, or straight in if this browser remembers one.
-export default function Enter() {
+// The children are what stands inside.
+export default function Enter({ children }: { children: React.ReactNode }) {
   const [screen, go] = useState<Screen>({ at: "opening" });
 
   useEffect(() => {
@@ -57,15 +57,7 @@ export default function Enter() {
     return "";
   }
 
-  if (screen.at === "inside") {
-    return (
-      <Page>
-        <h1 className="sr-only">Your labyrinth</h1>
-        {/* Always empty, until the shelf stands here. */}
-        <Empty />
-      </Page>
-    );
-  }
+  if (screen.at === "inside") return children;
 
   // Nothing in the flow can be selected, except what someone types.
   return (

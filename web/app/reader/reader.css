@@ -30,7 +30,7 @@
   column-count: 1;
   column-fill: auto;
   column-gap: round((100vw + var(--page-w)) / 2 - var(--measure), 1px);
-  font: 18px / 1.5 Georgia, "Noto Serif", serif;
+  font: 18px / 1.5 var(--font-book);
   hanging-punctuation: first;
   orphans: 2;
   widows: 2;
