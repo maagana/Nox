@@ -1,0 +1,49 @@
+/* The page. Everything about its shape follows from the window, so the first paint is right
+   without waiting for any script. */
+.book {
+  --frame: 48px;
+  --margin: 36px;
+  --page-h: min(100dvh - 2 * var(--frame), (100vw - 2 * var(--frame)) / 0.66);
+  --page-w: calc(var(--page-h) * 0.66);
+  --measure: round(min(var(--page-w) - 2 * var(--margin), 640px), 1px);
+}
+
+/* A phone is already the shape of a page, so the page is the whole screen. */
+@media (max-width: 640px) {
+  .book {
+    --frame: 0px;
+    --margin: 28px;
+    --page-h: 100dvh;
+    --page-w: 100vw;
+  }
+}
+
+/* The whole book in one row of columns, each one a page. The gap puts the neighbors just past the
+   edges of the window, so nothing shows beside the page and nothing appears out of nowhere.
+   Whole pixels everywhere, so the letters are as sharp on the last page as on the first. */
+.flow {
+  position: absolute;
+  top: round((100dvh - var(--page-h)) / 2 + var(--margin), 1px);
+  left: round((100vw - var(--measure)) / 2, 1px);
+  width: var(--measure);
+  height: calc(var(--page-h) - 2 * var(--margin));
+  column-count: 1;
+  column-fill: auto;
+  column-gap: round((100vw + var(--page-w)) / 2 - var(--measure), 1px);
+  font: 18px / 1.5 Georgia, "Noto Serif", serif;
+  hanging-punctuation: first;
+  orphans: 2;
+  widows: 2;
+}
+
+/* The desktop app's inks. Dimmed on black, because white letters stand on them. */
+::highlight(yellow) { background-color: #74682b; }
+::highlight(orange) { background-color: #744f2b; }
+::highlight(purple) { background-color: #553f70; }
+::highlight(blue) { background-color: #385571; }
+::highlight(green) { background-color: #406b40; }
+:root[data-theme="light"] ::highlight(yellow) { background-color: #fff1a6; }
+:root[data-theme="light"] ::highlight(orange) { background-color: #ffd2a6; }
+:root[data-theme="light"] ::highlight(purple) { background-color: #dcc6f8; }
+:root[data-theme="light"] ::highlight(blue) { background-color: #bcdcfa; }
+:root[data-theme="light"] ::highlight(green) { background-color: #c2ecc2; }
