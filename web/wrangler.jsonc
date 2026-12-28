@@ -1,6 +1,6 @@
 {
   "$schema": "https://unpkg.com/wrangler/config-schema.json",
-  "name": "tapt",
+  "name": "nox",
   "main": "worker/index.ts",
   "compatibility_date": "2026-12-01",
   // nox.tapt.so is the only public address. The others are here so the Worker can redirect them.
