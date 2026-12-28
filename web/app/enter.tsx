@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowLabel, softButton, solidButton } from "./arrow-button";
 import { forget, keep, recall } from "./keep";
 import { type Labyrinth, newWords, openLabyrinth, readWords } from "./key";
+import { Heading, Page } from "./page-parts";
 import { create, find } from "./server";
 
 type Question = { place: number; choices: string[] };
@@ -136,16 +137,6 @@ export default function Enter() {
         return <Import back={() => go({ at: "door" })} open={(text) => open(text, find)} />;
     }
   }
-}
-
-/** The whole window, with whatever is on it in the center. */
-function Page({ children }: { children: React.ReactNode }) {
-  return (
-    // At least as tall as the window, and taller only if the window is too short to hold it.
-    <main className="relative flex min-h-dvh items-center justify-center px-6 py-8">
-      {children}
-    </main>
-  );
 }
 
 /** Three of the words, each picked out of three choices. */
@@ -384,15 +375,6 @@ function Step({
         <ArrowLabel>{action}</ArrowLabel>
       </button>
     </form>
-  );
-}
-
-function Heading({ title, line }: { title: string; line: string }) {
-  return (
-    <div className="text-center">
-      <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
-      <p className="mt-1 text-[15px] leading-[22px] text-balance text-foreground/60">{line}</p>
-    </div>
   );
 }
 
