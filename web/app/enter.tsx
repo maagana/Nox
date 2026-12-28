@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ArrowLabel, softButton, solidButton } from "../arrow-button";
-import Nav from "../nav";
+import { ArrowLabel, softButton, solidButton } from "./arrow-button";
+import Nav from "./nav";
 import { forget, keep, recall } from "./keep";
 import { type Labyrinth, newWords, openLabyrinth, readWords } from "./key";
 import { create, find } from "./server";

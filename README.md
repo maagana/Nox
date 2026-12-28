@@ -117,7 +117,7 @@ npm run dev
 
 This serves the site at <http://localhost:3000>, with a local database that never touches nox.tapt.so. `npm run lint` checks the code, and `npm run build` writes the static site to `web/out/`.
 
-A labyrinth's twelve words turn into a signing key in the browser, using BIP-39, SLIP-0010 and SLIP-0013. The words and the private key are never sent. The server stores only the public key and when the labyrinth was created. See [`key.ts`](web/app/enter/key.ts) and [`labyrinth.ts`](web/worker/labyrinth.ts).
+A labyrinth's twelve words turn into a signing key in the browser, using BIP-39, SLIP-0010 and SLIP-0013. The words and the private key are never sent. The server stores only the public key and when the labyrinth was created. See [`key.ts`](web/app/key.ts) and [`labyrinth.ts`](web/worker/labyrinth.ts).
 
 ## Contributing
 

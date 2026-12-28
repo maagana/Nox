@@ -1,7 +1,7 @@
 // The list of labyrinths. PUT adds one and GET checks that one exists. Both have to be signed
 // by the labyrinth's own key, which is how the Worker knows who is asking.
 
-import { signedText } from "../app/enter/signed-text";
+import { signedText } from "../app/signed-text";
 
 /** The parts of a Cloudflare D1 database used here. */
 export type Database = {
