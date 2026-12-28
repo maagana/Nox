@@ -1,10 +1,11 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { ArrowLabel, softButton, solidButton } from "./arrow-button";
 import { forget, keep, recall } from "./keep";
 import { type Labyrinth, newWords, openLabyrinth, readWords } from "./key";
-import { Corner, Heading, Page } from "./page-parts";
+import { Heading, Page } from "./page-parts";
 import { create, find } from "./server";
 
 type Question = { place: number; choices: string[] };
@@ -81,7 +82,7 @@ export default function Enter({ children }: { children: React.ReactNode }) {
   // Nothing in the flow can be selected, except what someone types.
   return (
     <Page>
-      {screen.at === "door" && <Corner href="/download">Download</Corner>}
+      {screen.at === "door" && <Corner />}
       <div className="w-full max-w-sm select-none">{show()}</div>
     </Page>
   );
@@ -142,6 +143,20 @@ export default function Enter({ children }: { children: React.ReactNode }) {
         return <Import back={() => go({ at: "door" })} open={(text) => open(text, find)} />;
     }
   }
+}
+
+/** The way to the desktop app, in the top right corner. It takes up no room, so nothing moves. */
+function Corner() {
+  return (
+    <nav className="absolute top-2 right-2">
+      <Link
+        href="/download"
+        className="block rounded-lg p-4 text-[15px] text-foreground/60 transition-colors select-none hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-foreground"
+      >
+        Download
+      </Link>
+    </nav>
+  );
 }
 
 /** Three of the words, each picked out of three choices. */
