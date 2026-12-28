@@ -2,7 +2,6 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ArrowLabel, softButton, solidButton } from "./arrow-button";
-import Nav from "./nav";
 import { forget, keep, recall } from "./keep";
 import { type Labyrinth, newWords, openLabyrinth, readWords } from "./key";
 import { create, find } from "./server";
@@ -57,20 +56,17 @@ export default function Enter() {
   if (screen.at === "inside") {
     const { kept } = screen;
     return (
-      <Page
-        corner={
-          <button
-            type="button"
-            className={`${softButton} h-11 px-3.5 sm:h-9`}
-            onClick={async () => {
-              if (kept) await forget();
-              go({ at: "door" });
-            }}
-          >
-            <ArrowLabel>Leave</ArrowLabel>
-          </button>
-        }
-      >
+      <Page>
+        <button
+          type="button"
+          className={`${softButton} absolute top-4 right-4 h-11 px-3.5 sm:top-6 sm:right-6 sm:h-9`}
+          onClick={async () => {
+            if (kept) await forget();
+            go({ at: "door" });
+          }}
+        >
+          <ArrowLabel>Leave</ArrowLabel>
+        </button>
         {/* Empty until the shelf stands here. */}
         <h1 className="sr-only">Your labyrinth</h1>
       </Page>
@@ -142,14 +138,13 @@ export default function Enter() {
   }
 }
 
-/** The bar, with whatever belongs in its right corner, and the page under it. */
-function Page({ corner, children }: { corner?: React.ReactNode; children: React.ReactNode }) {
+/** The whole window, with whatever is on it in the center. */
+function Page({ children }: { children: React.ReactNode }) {
   return (
     // At least as tall as the window, and taller only if the window is too short to hold it.
-    <div className="flex min-h-dvh flex-col">
-      <Nav>{corner}</Nav>
-      <main className="flex flex-1 items-center justify-center px-6 py-8">{children}</main>
-    </div>
+    <main className="relative flex min-h-dvh items-center justify-center px-6 py-8">
+      {children}
+    </main>
   );
 }
 
