@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ArrowLabel, softButton, solidButton } from "./arrow-button";
-import { forget, keep, recall } from "./keep";
+import { keep, recall } from "./keep";
 import { type Labyrinth, newWords, openLabyrinth, readWords } from "./key";
 import { Heading, Page } from "./page-parts";
 import { create, find } from "./server";
@@ -15,7 +15,7 @@ type Screen =
   | { at: "words"; words: string[] }
   | { at: "check"; words: string[]; questions: Question[] }
   | { at: "import" }
-  | { at: "inside"; kept: boolean };
+  | { at: "inside" };
 
 const PLACES = Array.from({ length: 12 }, (_, i) => i);
 
@@ -32,7 +32,7 @@ export default function Enter() {
 
   useEffect(() => {
     void recall().then((labyrinth) =>
-      go(labyrinth ? { at: "inside", kept: true } : { at: "door" }),
+      go(labyrinth ? { at: "inside" } : { at: "door" }),
     );
   }, []);
 
@@ -50,24 +50,15 @@ export default function Enter() {
       return "This browser cannot make the key. Try a newer one.";
     }
     const problem = await ask(labyrinth);
-    if (!problem) go({ at: "inside", kept: await keep(labyrinth) });
-    return problem;
+    if (problem) return problem;
+    await keep(labyrinth);
+    go({ at: "inside" });
+    return "";
   }
 
   if (screen.at === "inside") {
-    const { kept } = screen;
     return (
       <Page>
-        <button
-          type="button"
-          className={`${softButton} absolute top-4 right-4 h-11 px-3.5 sm:top-6 sm:right-6 sm:h-9`}
-          onClick={async () => {
-            if (kept) await forget();
-            go({ at: "door" });
-          }}
-        >
-          <ArrowLabel>Leave</ArrowLabel>
-        </button>
         {/* Empty until the shelf stands here. */}
         <h1 className="sr-only">Your labyrinth</h1>
       </Page>
