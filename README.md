@@ -125,4 +125,6 @@ Report bugs and ask questions in [GitHub issues](https://github.com/maagana/Nox/
 
 ## License
 
-UNLICENSED. No license has been chosen, so all rights stay with [maagana](https://github.com/maagana).
+[AGPL-3.0-only](LICENSE) © [maagana](https://github.com/maagana)
+
+The text of *Alice's Adventures in Wonderland* in `web/` is in the public domain.
