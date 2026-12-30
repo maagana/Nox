@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowLabel, softButton, solidButton } from "./arrow-button";
 import { forget, keep, recall } from "./keep";
 import { type Labyrinth, newWords, openLabyrinth, readWords } from "./key";
+import NoxMark from "./nox-mark";
 import { Heading, Page } from "./page-parts";
 import { create, find } from "./server";
 
@@ -96,7 +97,10 @@ export default function Enter({ children }: { children: React.ReactNode }) {
       case "door":
         return (
           <div className="flex flex-col gap-8">
-            <Heading title="Nox" line="Enter your labyrinth" />
+            <div className="flex flex-col items-center gap-6">
+              <NoxMark className="h-14" />
+              <Heading title="Nox" line="Enter your labyrinth" />
+            </div>
             <div className="flex flex-col gap-3">
               <button
                 type="button"
